@@ -230,6 +230,36 @@ namespace
 		return true;
 	}
 
+	// Alpha-tested lighting techniques the game's shaders have no alpha-test variant of (parallax:
+	// Riverwood's inn's pelts and rugs), found by LightingTechniqueHook; the portal pass draws them
+	// without the bit.
+	std::vector<std::uint32_t> noAlphaTestVariant;
+	bool                       alphaTestBitAdded = false;  // by DrawPassHook, for the pass being drawn
+
+	// BSLightingShader::SetupTechnique: false when the shader has no variant for the technique, and
+	// the pass is then not drawn at all, without a word. The game's shaders load their variants as
+	// they are first asked for, so whether one exists shows only here. A technique the portal pass
+	// added the alpha-test bit to that has no such variant is set up without it, this time and
+	// from then on.
+	struct LightingTechniqueHook
+	{
+		static bool Thunk(RE::BSShader* a_shader, std::uint32_t a_technique)
+		{
+			if (func(a_shader, a_technique)) {
+				return true;
+			}
+			constexpr auto kBit = static_cast<std::uint32_t>(RE::BSLightingShader::TechniqueFlag::kDoAlphaTest);
+			if (!alphaTestBitAdded || !(a_technique & kBit)) {
+				return false;
+			}
+			const auto without = a_technique & ~kBit;
+			noAlphaTestVariant.push_back(without);
+			logger::info("portal: no alpha-test variant of lighting technique {:X}; the portal pass draws it without the alpha test", without);
+			return func(a_shader, without);
+		}
+		static inline REL::Relocation<decltype(Thunk)> func;
+	};
+
 	struct DrawPassHook
 	{
 		static void Thunk(RE::BSRenderPass* a_pass, std::uint32_t a_technique, bool a_alphaTest, std::uint32_t a_renderFlags)
@@ -279,19 +309,20 @@ namespace
 				CutBeforeFreed(a_pass);
 				return;
 			}
-			// The game's own lighting shader leaves alpha-tested shapes (leaves, grass and flower
-			// cards) to the main view's depth prepass, which cuts them, and then draws them with depth
-			// test EQUAL. The portal pass has no prepass: through a gate every bush was a solid card.
-			// The shader's alpha-test variant cuts them itself. Community Shaders' lighting shader
-			// tests alpha in its own pass already.
-			if (inPortalSubmit && a_alphaTest && ::Render::Backend::GameShaders() && a_pass && a_pass->shader &&
-				a_pass->shader->shaderType.get() == RE::BSShader::Type::Lighting) {
-				a_technique |= static_cast<std::uint32_t>(RE::BSLightingShader::TechniqueFlag::kDoAlphaTest);
-			}
 			// The portal pass with its own shadow mask (NativePortalShadows): its lighting passes read it.
 			if (inPortalSubmit && ::Render::Native::PortalShadowMask() && a_pass && a_pass->shader && a_pass->shader->shaderType.get() == RE::BSShader::Type::Lighting) {
 				using Flag = RE::BSLightingShader::TechniqueFlag;
 				a_technique |= static_cast<std::uint32_t>(Flag::kShadowDir) | static_cast<std::uint32_t>(Flag::kDefShadow);
+			}
+			// The game's own lighting shader leaves alpha-tested shapes (leaves, grass and flower
+			// cards) to the main view's depth prepass, which cuts them, and then draws them with depth
+			// test EQUAL. The portal pass has no prepass: through a gate every bush was a solid card.
+			// The shader's alpha-test variant cuts them itself, where there is one (LightingTechniqueHook).
+			// Community Shaders' lighting shader tests alpha in its own pass already.
+			if (inPortalSubmit && a_alphaTest && ::Render::Backend::GameShaders() && a_pass && a_pass->shader &&
+				a_pass->shader->shaderType.get() == RE::BSShader::Type::Lighting && !std::ranges::contains(noAlphaTestVariant, a_technique)) {
+				a_technique |= static_cast<std::uint32_t>(RE::BSLightingShader::TechniqueFlag::kDoAlphaTest);
+				alphaTestBitAdded = true;
 			}
 			// The street merged into an interior: the engine draws the sun's shadow mask indoors while
 			// it is (Native::SetStreetSun), but the street's shapes come with an interior's technique,
@@ -304,6 +335,7 @@ namespace
 				a_technique |= static_cast<std::uint32_t>(Flag::kShadowDir) | static_cast<std::uint32_t>(Flag::kDefShadow);
 			}
 			func(a_pass, a_technique, a_alphaTest, a_renderFlags);
+			alphaTestBitAdded = false;
 			if (inPortalSubmit && a_pass) {
 				CutBeforeFreed(a_pass);
 			}
@@ -3096,6 +3128,10 @@ namespace Portal::Render
 		Hooks::RequireCall(playerView.address(), REL::RelocationID(35560, 36559), "portal: Main::RenderPlayerView");
 		RenderPlayerViewHook::func = trampoline.write_call<5>(playerView.address(), RenderPlayerViewHook::Thunk);
 		DrawPassHook::func = trampoline.write_call<5>(drawPass.address(), DrawPassHook::Thunk);
+		{
+			REL::Relocation<std::uintptr_t> lightingShader{ RE::VTABLE_BSLightingShader[0] };
+			LightingTechniqueHook::func = lightingShader.write_vfunc(0x2, LightingTechniqueHook::Thunk);
+		}
 		REL::Relocation<std::uintptr_t> blended{ REL::RelocationID(100424, 107142), REL::Relocate(0x2B4, 0x2DF) };
 		Hooks::RequireCall(blended.address(), REL::RelocationID(99791, 106438), "portal: the world's blended shapes");
 		BlendedWorldHook::func = trampoline.write_call<5>(blended.address(), BlendedWorldHook::Thunk);

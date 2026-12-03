@@ -2,6 +2,8 @@
 
 ## Latest
 
+- Without Community Shaders, rugs and pelts inside a building no longer go missing from its
+  open doorway with merging switched off (the Sleeping Giant Inn).
 - Walking through a door while it stands open, its leaf no longer jumps to the other side of the
   doorway (the Sleeping Giant Inn, the Riverwood Trader).
 - For plugin authors: another plugin can push seamless doors open and shut itself, such as a door

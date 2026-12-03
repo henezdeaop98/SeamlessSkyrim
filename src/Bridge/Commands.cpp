@@ -1123,6 +1123,41 @@ namespace Bridge
 			 } } },
 			// Tests (run_suite's checks): see Portal::Manager::SceneCheck.
 			{ "scene_check", { [](const json& a) { return Portal::Manager::SceneCheck(a.value("radius", 3000.0f)); } } },
+			// Diagnostics: where the 3D of each reference of the spaces behind doors hangs (the portal's
+			// own scene, the world's, or nowhere), and what their portal graphs keep outside the rooms.
+			// What hangs nowhere can't be drawn by any cull.
+			{ "space_hang", { [](const json& a) {
+				 const auto limit = a.value("limit", 40);
+				 json       cells = json::array();
+				 for (auto* cell : Portal::Manager::RemoteCells()) {
+					 std::map<std::string, int> counts;
+					 json                       elsewhere = json::array();
+					 cell->ForEachReference([&](RE::TESObjectREFR* a_ref) {
+						 auto* object = a_ref ? a_ref->Get3D() : nullptr;
+						 if (!object) {
+							 return RE::BSContainer::ForEachResult::kContinue;
+						 }
+						 const RE::NiAVObject* top = object;
+						 while (top->parent) {
+							 top = top->parent;
+						 }
+						 const char* where = Portal::LightScene::IsOurs(top) ? "portal" : top == RE::Main::WorldRootNode() ? "world" : "nowhere";
+						 ++counts[std::format("{}{}", where, object->GetAppCulled() ? " (app-culled)" : "")];
+						 if (std::string_view(where) != "portal" && static_cast<int>(elsewhere.size()) < limit) {
+							 const auto& p = object->world.translate;
+							 elsewhere.push_back(std::format("{:08X} '{}' {} at ({:.0f} {:.0f} {:.0f}) top '{}'{}", a_ref->GetFormID(), object->name.c_str(), where, p.x, p.y, p.z, top->name.c_str(),
+								 object->GetAppCulled() ? " app-culled" : ""));
+						 }
+						 return RE::BSContainer::ForEachResult::kContinue;
+					 });
+					 auto*       loaded = cell->GetRuntimeData().loadedData;
+					 const auto* graph = loaded ? loaded->portalGraph.get() : nullptr;
+					 cells.push_back({ { "cell", std::format("{:08X}", cell->GetFormID()) }, { "counts", counts }, { "elsewhere", elsewhere },
+						 { "alwaysRender", graph ? graph->alwaysRenderChildren.size() : 0 }, { "pendingAlwaysRender", graph ? graph->pendingAlwaysRenderAdds.size() : 0 },
+						 { "rooms", graph ? graph->rooms.size() : 0 } });
+				 }
+				 return json{ { "cells", cells } };
+			 } } },
 			{ "merged_shapes", { [](const json& a) {
 				 const auto& p = a.at("near");
 				 return json{ { "shapes", Portal::Manager::MergedShapesReport({ p.at(0).get<float>(), p.at(1).get<float>(), p.at(2).get<float>() }, a.value("far", 3000.0f)) } };

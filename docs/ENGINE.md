@@ -574,7 +574,13 @@ the end. These were expensive to find. Add new ones in the same change that need
   although `SetupAndDrawPass` gets `alphaTest` true and `RendererShadowState::alphaTestEnabled`
   and `alphaTestRef` are set. A pass without a prepass (the portal pass) draws leaves and grass as
   solid cards unless bit 20 is added to the technique; the game's shader package has those
-  variants (1.5.97 checked). Community Shaders' lighting shader tests alpha anyway.
+  variants for the plain technique (1.5.97 checked) but not for parallax (bits 29:24 = 3 after
+  `kTechniqueIDBase`; AE 1.6.1170): a parallax shape drawn with bit 20 comes out as nothing, with
+  no error (Riverwood's inn's pelts). The variants load as they are first asked for:
+  `BSShader::vertexShaders` / `pixelShaders` don't list one before that, so looking it up there
+  says "missing" for all. A missing variant shows as `SetupTechnique` (vtable slot 2) returning
+  false, after which the pass isn't drawn (`LightingTechniqueHook`). Community Shaders' lighting
+  shader tests alpha anyway.
 - **Camera data in the frame:** at the start of `RenderPlayerView` the NiCamera has this frame's
   transform but the renderer's camera data (`RendererShadowState::cameraData`) is still the last
   frame's; by `Main::RenderWorld` both are this frame's.
