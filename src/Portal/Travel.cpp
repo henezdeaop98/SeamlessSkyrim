@@ -1,4 +1,5 @@
 #include "Portal/Travel.h"
+#include <unordered_set>
 #include "Portal/RemoteCell.h"
 
 #include "Bridge/AgentMode.h"
@@ -206,8 +207,82 @@ namespace
 
 	// Queues the engine's own door teleport, without its fade and loading screen, and points it at
 	// the place the player is walking to on the other side instead of the door's marker.
+	void SendDelayedEvents(std::string_view a_why);
+
+	// The sky kept live indoors. Going in, the sky lets go of its clouds' (and other objects')
+	// textures; coming out, its first update loads them again from disk and uploads them (~20 ms of
+	// the walk-out's frame: Sky::Update -> ... -> ReadFile, d3d11). Held here from walking in until the
+	// first sky update outside, they are still loaded when asked for again.
+	bool                                         holdSkyTextures = true;  // [Portals] bHoldSkyTextures
+	std::vector<RE::NiPointer<RE::NiTexture>>    heldSkyTextures;
+
+	void HoldSkyTextures()
+	{
+		heldSkyTextures.clear();
+		auto* sky = RE::Sky::GetSingleton();
+		if (!holdSkyTextures || !sky) {
+			return;
+		}
+		std::unordered_set<RE::NiTexture*> seen;
+		const auto hold = [&](RE::NiTexture* a_texture) {
+			if (a_texture && seen.insert(a_texture).second) {
+				heldSkyTextures.emplace_back(a_texture);
+			}
+		};
+		const auto holdShape = [&](RE::BSGeometry* a_shape) {
+			auto* property = a_shape ? a_shape->GetGeometryRuntimeData().shaderProperty.get() : nullptr;
+			if (auto* skyShader = property ? netimmerse_cast<RE::BSSkyShaderProperty*>(property) : nullptr) {
+				hold(skyShader->pBaseTexture);
+				hold(skyShader->pBlendTexture);
+			}
+		};
+		for (RE::NiAVObject* root : { static_cast<RE::NiAVObject*>(sky->root.get()), static_cast<RE::NiAVObject*>(sky->moonsRoot.get()) }) {
+			if (root) {
+				RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* a_shape) {
+					holdShape(a_shape);
+					return RE::BSVisit::BSVisitControl::kContinue;
+				});
+			}
+		}
+		if (auto* clouds = sky->clouds) {
+			for (std::uint32_t i = 0; i < RE::Clouds::kTotalLayers; ++i) {
+				holdShape(clouds->clouds[i].get());
+				hold(clouds->transTexture[i].get());
+			}
+		}
+		// The weather's texture list (AE 1.6.1170): Sky::Update (ID 26229) -> ID 26246 + 0x20C hands
+		// ID 26327 the current weather's list (weather + 0x8A0, its array at + 0x20). ID 26327 lets go
+		// of the previous list's textures (each entry's + 0x40) and loads the new list's by name
+		// (ID 106984: entry + 0x38 -> ID 105640). The list in use is kept in ID 414867. Indoors there
+		// is no weather list, so the street's textures were freed going in and read from disk coming out.
+		if (REL::Module::IsAE() && REL::Module::get().version() >= SKSE::RUNTIME_SSE_1_6_629) {
+			REL::Relocation<std::uintptr_t*> activeList{ REL::ID(414867) };
+			if (const auto list = *activeList.get()) {
+				const auto data = *reinterpret_cast<std::uintptr_t**>(list + 0x8);
+				const auto size = *reinterpret_cast<std::uint32_t*>(list + 0x18);
+				for (std::uint32_t i = 0; data && i < size && i < 256; ++i) {
+					if (data[i]) {
+						hold(*reinterpret_cast<RE::NiTexture**>(data[i] + 0x40));
+					}
+				}
+				Note(std::format("the weather's texture list has {} entries", size));
+			}
+		}
+		Note(std::format("{} sky texture(s) held while indoors", heldSkyTextures.size()));
+	}
+
+	void LetGoOfSkyTextures(std::string_view a_why)
+	{
+		if (!heldSkyTextures.empty()) {
+			logger::info("travel: {} sky texture(s) let go ({})", heldSkyTextures.size(), a_why);
+			heldSkyTextures.clear();
+		}
+	}
+
 	void Begin(const Portal::Manager::Active& a_portal, bool a_limitCamera)
 	{
+		// The last crossing's, if it was only a frame or two ago: told before this one's.
+		SendDelayedEvents("before the next crossing");
 		// The grid this space hands over or takes back is whole when the crossing looks at it.
 		Portal::RemoteCell::AttachDeferredGrid(true);
 		auto*                  player = RE::PlayerCharacter::GetSingleton();
@@ -314,6 +389,9 @@ namespace
 		}
 		auto* from = RE::PlayerCharacter::GetSingleton()->GetParentCell();
 		leftExterior = from && !from->IsInteriorCell();
+		if (leftExterior && a_portal.cell && a_portal.cell->IsInteriorCell()) {
+			HoldSkyTextures();
+		}
 		tripTo = a_portal.cell;
 		gateSide = leftExterior && tripTo && !tripTo->IsInteriorCell() && door->GetParentCell() && !door->GetParentCell()->IsInteriorCell() ?
 		               door->GetParentCell() :
@@ -796,7 +874,12 @@ namespace
 				{
 					static REL::Relocation<void (*)(RE::Sky*, float)> updateSky{ REL::RelocationID(25682, 26229) };
 					if (auto* sky = RE::Sky::GetSingleton()) {
+						const auto skyStart = Clock::now();
 						updateSky(sky, 0.0f);
+						Note(std::format("sky update took {:.1f} ms ({} sky texture(s) held)", Ms(Clock::now() - skyStart), heldSkyTextures.size()));
+						if (auto* here = a_player->GetParentCell(); here && !here->IsInteriorCell()) {
+							LetGoOfSkyTextures("outside again, the sky has its own");
+						}
 						auto* scene = RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0];
 						auto* sun = scene && scene->GetRuntimeData().sunLight ? scene->GetRuntimeData().sunLight->light.get() : nullptr;
 						if (sun) {
@@ -873,12 +956,228 @@ namespace
 		settleMapped = false;
 	}
 
+	// ---- the player's cell and location change, told late (docs/future/LIVE-SPACES.md) ----------
+	// PlayerCharacter::SetParentCell (ID 40466, the player's TESObjectREFR vfunc 0x98, called by
+	// ID 19411 + 0x251 in the teleport) sets the player's cell and location and tells every listener:
+	// + 0x75 and + 0xC1 send the BGSActorCellEvent "left" and "entered" (ID 41034, the player's event
+	// source at + 0x2D8; DynDOLOD and other plugins), + 0x154 the TESActorLocationChangeEvent (ID
+	// 20039, ScriptEventSourceHolder + 0x108; scripts, Light Placer). Read off AE 1.6.1170. In a
+	// seamless crossing the sends are held and made iDelayCellEvents frames later, in order: what the
+	// listeners do then is not in the crossing's frame. The player's cell and location are set at once
+	// as before; only the telling waits.
+	int delayCellEventFrames = 2;  // [Portals] iDelayCellEvents; 0: told in the crossing's frame
+	struct CellEvent
+	{
+		std::uint32_t actor;  // RefHandle
+		RE::FormID    cell;
+		std::uint32_t flags;  // 1: left, 0: entered
+	};
+	static_assert(sizeof(CellEvent) == 12);
+	struct LocationEvent
+	{
+		RE::TESObjectREFR* actor;
+		RE::BGSLocation*   oldLocation;
+		RE::BGSLocation*   newLocation;
+	};
+	struct DelayedEvent
+	{
+		void*                             source;
+		std::optional<CellEvent>          cell;
+		RE::NiPointer<RE::TESObjectREFR>  actor;  // of a location event, held meanwhile
+		RE::BGSLocation*                  oldLocation = nullptr;
+		RE::BGSLocation*                  newLocation = nullptr;
+	};
+	std::vector<DelayedEvent> delayedEvents;
+	int                       delayedFor = 0;  // frames left
+	bool                      tellingCrossingEvents = false;
+	bool                      lastGoodSpotFix = false;  // the sites below were found as read
+
+	// The player's "last good spot" (AE 1.6.1170): ID 40470 saves the player's position (+0x480) and
+	// cell or worldspace (+0x990). At its end, the player's SetParentCell (ID 40466 + 0x440) sets bit
+	// 0x10 of +0xBE2 when the new cell's worldspace isn't that saved one, and the next
+	// PlayerCharacter::Update (ID 40447 + 0x6F6) then teleports the player back to the saved spot
+	// (ID 40469). With the cell events sent in the crossing's frame, the saved spot is up to date by
+	// then; with them delayed it is still the room walked out of, so the player was sent back inside.
+	// Our crossing is a real move through a door, so: save the new spot, drop the flag.
+	void SettleLastGoodSpot()
+	{
+		if (!lastGoodSpotFix) {
+			return;
+		}
+		auto* const player = RE::PlayerCharacter::GetSingleton();
+		auto&       flags = *reinterpret_cast<std::uint8_t*>(reinterpret_cast<std::uintptr_t>(player) + 0xBE2);
+		const auto  saved = *reinterpret_cast<RE::TESForm**>(reinterpret_cast<std::uintptr_t>(player) + 0x990);
+		const bool  flagged = (flags & 0x10) != 0;
+		flags &= ~std::uint8_t{ 0x10 };
+		using Save_t = void(RE::PlayerCharacter*);
+		REL::Relocation<Save_t> save{ REL::ID(40470) };
+		save(player);
+		const auto now = *reinterpret_cast<RE::TESForm**>(reinterpret_cast<std::uintptr_t>(player) + 0x990);
+		logger::info("travel: last good spot {:08X} -> {:08X}{}", saved ? saved->GetFormID() : 0, now ? now->GetFormID() : 0,
+			flagged ? " (the engine had flagged a teleport back; dropped)" : "");
+	}
+
+	struct CellEventHook
+	{
+		static void Thunk(void* a_source, CellEvent* a_event)
+		{
+			if (seamlessTeleport && delayCellEventFrames > 0) {
+				delayedEvents.push_back({ a_source, *a_event });
+				delayedFor = delayCellEventFrames;
+				return;
+			}
+			func(a_source, a_event);
+		}
+		static inline REL::Relocation<decltype(Thunk)> func;
+	};
+
+	struct LocationEventHook
+	{
+		static void Thunk(void* a_source, LocationEvent* a_event)
+		{
+			if (seamlessTeleport && delayCellEventFrames > 0) {
+				delayedEvents.push_back({ a_source, std::nullopt, RE::NiPointer<RE::TESObjectREFR>(a_event->actor), a_event->oldLocation, a_event->newLocation });
+				delayedFor = delayCellEventFrames;
+				return;
+			}
+			func(a_source, a_event);
+		}
+		static inline REL::Relocation<decltype(Thunk)> func;
+	};
+
+	// ---- DIAGNOSTIC (crossing branch): who queues a teleport after a seamless crossing ----------
+	// For kWatchSeconds after a crossing, a hardware data breakpoint (DR0) on the main thread watches
+	// the player's queued-teleport valid flag; every write is logged with the writer's stack
+	// (module+offset, resolved offline with tools/crossing_report.py's ID table).
+	constexpr float kWatchSeconds = 3.0f;
+	bool            watchTeleports = false;  // [Portals] bWatchTeleport
+	std::atomic<std::uintptr_t> watchedAddress = 0;
+	DWORD                       mainThreadId = 0;
+	std::optional<Clock::time_point> watchUntil;
+	PVOID                       watchHandler = nullptr;
+
+	std::string DescribeAddress(std::uintptr_t a_address)
+	{
+		HMODULE module = nullptr;
+		if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(a_address), &module)) {
+			return std::format("?+{:X}", a_address);
+		}
+		wchar_t path[MAX_PATH]{};
+		::GetModuleFileNameW(module, path, MAX_PATH);
+		return std::format("{}+{:X}", std::filesystem::path(path).stem().string(), a_address - reinterpret_cast<std::uintptr_t>(module));
+	}
+
+	LONG CALLBACK WatchHandler(EXCEPTION_POINTERS* a_info)
+	{
+		if (a_info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !(a_info->ContextRecord->Dr6 & 1) || !watchedAddress) {
+			return EXCEPTION_CONTINUE_SEARCH;
+		}
+		a_info->ContextRecord->Dr6 = 0;
+		void*      frames[24]{};
+		const auto count = ::RtlCaptureStackBackTrace(0, static_cast<DWORD>(std::size(frames)), frames, nullptr);
+		std::string stack = DescribeAddress(reinterpret_cast<std::uintptr_t>(a_info->ExceptionRecord->ExceptionAddress));
+		for (USHORT i = 0; i < count; ++i) {
+			stack += "," + DescribeAddress(reinterpret_cast<std::uintptr_t>(frames[i]));
+		}
+		logger::info("travel: WATCH queued teleport flag set to {} by {}", *reinterpret_cast<const std::uint8_t*>(watchedAddress.load()), stack);
+		return EXCEPTION_CONTINUE_EXECUTION;
+	}
+
+	// From the main thread: a helper thread suspends it, sets or clears DR0, resumes it.
+	void SetWatch(bool a_on)
+	{
+		if (!mainThreadId) {
+			return;
+		}
+		if (!watchHandler) {
+			watchHandler = ::AddVectoredExceptionHandler(1, WatchHandler);
+		}
+		auto* player = RE::PlayerCharacter::GetSingleton();
+		watchedAddress = a_on ? reinterpret_cast<std::uintptr_t>(&player->GetPlayerRuntimeData().queuedTargetLoc.isValid) : 0;
+		const auto address = watchedAddress.load();
+		std::thread([address, a_on] {
+			HANDLE thread = ::OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, mainThreadId);
+			if (!thread) {
+				return;
+			}
+			::SuspendThread(thread);
+			CONTEXT context{};
+			context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+			::GetThreadContext(thread, &context);
+			context.Dr0 = a_on ? address : 0;
+			// L0 enable, R/W0 = 01 (write), LEN0 = 00 (1 byte).
+			context.Dr7 = a_on ? ((context.Dr7 & ~0xF0003ull) | 0x1 | (0x1ull << 16)) : (context.Dr7 & ~0xF0003ull);
+			context.Dr6 = 0;
+			::SetThreadContext(thread, &context);
+			::ResumeThread(thread);
+			::CloseHandle(thread);
+		}).join();
+	}
+
+	// Main thread: the held sends made, in the order they were held.
+	void SendDelayedEvents(std::string_view a_why)
+	{
+		if (delayedEvents.empty()) {
+			return;
+		}
+		auto       events = std::move(delayedEvents);
+		delayedEvents.clear();
+		delayedFor = 0;
+		const auto start = Clock::now();
+		tellingCrossingEvents = true;
+		for (auto& event : events) {
+			if (event.cell) {
+				CellEventHook::func(event.source, &*event.cell);
+			} else {
+				LocationEvent location{ event.actor.get(), event.oldLocation, event.newLocation };
+				LocationEventHook::func(event.source, &location);
+			}
+		}
+		tellingCrossingEvents = false;
+		logger::info("travel: {} cell/location event(s) told {}: {:.1f} ms", events.size(), a_why, Ms(Clock::now() - start));
+	}
+
+	void InstallDelayedEvents()
+	{
+		if (!REL::Module::IsAE() || REL::Module::get().version() < SKSE::RUNTIME_SSE_1_6_629) {
+			logger::info("travel: cell events told in the crossing's frame (sites read on AE 1.6.1170 only)");
+			return;
+		}
+		const auto callsTo = [](std::uintptr_t a_site, REL::ID a_callee) {
+			const auto* code = reinterpret_cast<const std::uint8_t*>(a_site);
+			return code[0] == 0xE8 && a_site + 5 + *reinterpret_cast<const std::int32_t*>(code + 1) == a_callee.address();
+		};
+		REL::Relocation<std::uintptr_t> left{ REL::ID(40466), 0x75 };
+		REL::Relocation<std::uintptr_t> entered{ REL::ID(40466), 0xC1 };
+		REL::Relocation<std::uintptr_t> location{ REL::ID(40466), 0x154 };
+		if (!callsTo(left.address(), REL::ID(41034)) || !callsTo(entered.address(), REL::ID(41034)) || !callsTo(location.address(), REL::ID(20039))) {
+			logger::warn("travel: cell events told in the crossing's frame: ID 40466 isn't the code read off 1.6.1170");
+			return;
+		}
+		CellEventHook::func = SKSE::GetTrampoline().write_call<5>(left.address(), CellEventHook::Thunk);
+		SKSE::GetTrampoline().write_call<5>(entered.address(), CellEventHook::Thunk);
+		LocationEventHook::func = SKSE::GetTrampoline().write_call<5>(location.address(), LocationEventHook::Thunk);
+		// or byte [rdi+0xBE2], 0x10 at 40466 + 0x440; ID 40470 starts push rdi / sub rsp,30h.
+		static constexpr std::uint8_t flagSet[] = { 0x80, 0x8F, 0xE2, 0x0B, 0x00, 0x00, 0x10 };
+		static constexpr std::uint8_t saveHead[] = { 0x40, 0x57, 0x48, 0x83, 0xEC, 0x30 };
+		REL::Relocation<std::uintptr_t> flagSite{ REL::ID(40466), 0x440 };
+		lastGoodSpotFix = std::memcmp(reinterpret_cast<const void*>(flagSite.address()), flagSet, sizeof(flagSet)) == 0 &&
+		                  std::memcmp(reinterpret_cast<const void*>(REL::ID(40470).address()), saveHead, sizeof(saveHead)) == 0;
+		if (!lastGoodSpotFix) {
+			logger::warn("travel: the player's last good spot isn't the code read off 1.6.1170; delayed events may send the player back");
+		}
+		logger::info("travel: cell and location events of a seamless crossing told {} frame(s) late (iDelayCellEvents)", delayCellEventFrames);
+	}
+
 	// Every trip of the game's own shows its loading screen; a seamless one never does (skipLoadScreen).
 	struct LoadingScreenSink : RE::BSTEventSink<RE::MenuOpenCloseEvent>
 	{
 		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
 		{
 			if (a_event->opening && a_event->menuName == RE::LoadingMenu::MENU_NAME) {
+				// Told first, while the world they are about is still there.
+				SendDelayedEvents("before a loading screen");
+				LetGoOfSkyTextures("a loading screen");
 				ForgetArrival();
 			}
 			return RE::BSEventNotifyControl::kContinue;
@@ -896,12 +1195,33 @@ namespace
 				const auto portal = *pending;
 				pending.reset();
 				pendingSet = false;
+				if (watchUntil) {
+					SetWatch(false);  // not our own queueing
+					watchUntil.reset();
+				}
+				auto*      from = RE::PlayerCharacter::GetSingleton()->GetParentCell();
+				const auto kind = std::format("{} -> {}", from && from->IsInteriorCell() ? "interior" : "exterior",
+					portal.cell && portal.cell->IsInteriorCell() ? "interior" : "exterior");
+				const auto started = Clock::now();
 				{
 					const Perf::Scope scope("crossing begin");
 					Begin(portal, pendingLimitsCamera);
 				}
+				const auto begun = Clock::now();
 				guard.unlock();
 				ProcessTeleportHook::Thunk(RE::PlayerCharacter::GetSingleton());
+				if (!delayedEvents.empty()) {
+					SettleLastGoodSpot();
+				}
+				// One line per crossing, also outside agent sessions: what the crossing's frame cost on top.
+				logger::info("travel: crossing {} took {:.1f} ms (begin {:.1f}, teleport and arrival {:.1f})", kind, Ms(Clock::now() - started),
+					Ms(begun - started), Ms(Clock::now() - begun));
+				if (watchTeleports) {
+					mainThreadId = ::GetCurrentThreadId();
+					SetWatch(true);
+					watchUntil = Clock::now() + std::chrono::milliseconds(static_cast<int>(kWatchSeconds * 1000));
+					logger::info("travel: WATCH armed on the queued teleport flag for {:.0f} s", kWatchSeconds);
+				}
 			}
 		}
 		static inline REL::Relocation<decltype(Thunk)> func;
@@ -919,8 +1239,20 @@ namespace Portal::Travel
 			const auto ini = Paths::PluginDirectory() / "SeamlessSkyrim.ini";
 			keepStreet = ::GetPrivateProfileIntW(L"Portals", L"bKeepStreetOnEntry", 1, ini.c_str()) != 0;
 			keepGate = ::GetPrivateProfileIntW(L"Portals", L"bKeepGateSide", 1, ini.c_str()) != 0;
+			Portal::RemoteCell::keepRoomLeft = ::GetPrivateProfileIntW(L"Portals", L"bKeepRoomLeft", 1, ini.c_str()) != 0;
+			logger::info("travel: room walked out of into another interior {} (bKeepRoomLeft)", Portal::RemoteCell::keepRoomLeft ? "kept attached" : "detached and attached again");
+			holdSkyTextures = ::GetPrivateProfileIntW(L"Portals", L"bHoldSkyTextures", 1, ini.c_str()) != 0;
+			watchTeleports = ::GetPrivateProfileIntW(L"Portals", L"bWatchTeleport", 0, ini.c_str()) != 0;
+			delayCellEventFrames = static_cast<int>(::GetPrivateProfileIntW(L"Portals", L"iDelayCellEvents", 2, ini.c_str()));
+			if (delayCellEventFrames > 0) {
+				InstallDelayedEvents();
+			} else {
+				logger::info("travel: cell events told in the crossing's frame (iDelayCellEvents=0)");
+			}
 		}
-		if (AgentMode::Enabled()) {
+		// Diagnostics (crossing branch): also outside agent sessions, so crossings in ordinary play
+		// on another machine are sampled too.
+		{
 			wchar_t folder[MAX_PATH]{};
 			const auto ini = Paths::PluginDirectory() / "SeamlessSkyrim.ini";
 			if (::GetPrivateProfileStringW(L"Portals", L"sProfileCrossingsTo", L"", folder, MAX_PATH, ini.c_str()) > 0) {
@@ -997,6 +1329,11 @@ namespace Portal::Travel
 		return arrivalFrame.load();
 	}
 
+	bool TellingCrossingEvents()
+	{
+		return tellingCrossingEvents;
+	}
+
 	bool CrossingPending()
 	{
 		return pendingSet.load();
@@ -1071,6 +1408,14 @@ namespace Portal::Travel
 	{
 		Sampler::SetMainThread();
 		std::scoped_lock guard(lock);
+		if (watchUntil && Clock::now() >= *watchUntil) {
+			SetWatch(false);
+			watchUntil.reset();
+			logger::info("travel: WATCH disarmed");
+		}
+		if (!delayedEvents.empty() && --delayedFor <= 0) {
+			SendDelayedEvents(std::format("{} frame(s) after the crossing", delayCellEventFrames));
+		}
 		Portal::RemoteCell::AttachDeferredGrid(false);
 		if (purgeDeadline && (!LoadsPending() || Clock::now() >= *purgeDeadline)) {
 			const bool timedOut = Clock::now() >= *purgeDeadline;

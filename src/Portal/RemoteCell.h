@@ -140,6 +140,8 @@ namespace Portal
 		// to every mod's sink twice per crossing and its lights were made anew.
 		static inline bool keepInteriorOnExit = false;
 		static inline bool keepInterior = true;    // diagnostics (travel_options)
+		// From one interior into another too (RoomLeftDetachHook). [Portals] bKeepRoomLeft, to compare.
+		static inline bool keepRoomLeft = true;
 		// The first walk out after loading a game indoors sets the grid up anew and attaches the
 		// cells beyond the nine the street hands over: ~20 ms of the crossing's frame, most of it
 		// other mods' work on each reference's attach (DynDOLOD). Set by the crossing for its
@@ -340,6 +342,15 @@ namespace Portal
 		static inline std::vector<RE::NiPointer<RE::BSLight>> handedRoomShadowLights;
 		static inline RE::TESObjectCELL*                      handedRoom = nullptr;    // see Release
 		static inline RE::TESObjectCELL*                      roomTaken = nullptr;     // between the two walk-in hooks
+		// From one interior into another: the lights of the room walked out of, kept attached
+		// (RoomLeftDetachHook), until the space behind the door come out of takes it (AttachOne).
+		// Apart from handedRoomLights, which hold the room walked into at that moment.
+		static inline std::vector<RE::NiPointer<RE::BSLight>> leftRoomLights;
+		static inline std::vector<RE::NiPointer<RE::BSLight>> leftRoomShadowLights;
+		// The hook is in (AE 1.6.629 and later, where its site was read).
+		static inline bool                                    roomToRoomHook = false;
+		static void TakeLightsUnder(RE::ShadowSceneNode* a_scene, const RE::NiAVObject* a_cell3D, std::vector<RE::NiPointer<RE::BSLight>>& a_lights,
+			std::vector<RE::NiPointer<RE::BSLight>>& a_shadowLights);
 		static RE::NiNode*                                    KeptRoot();
 		static void                                           TakeRoomLights(RE::ShadowSceneNode* a_scene, const RE::NiAVObject* a_cell3D);
 		// The lights of the outer cells, in no scene while the player is indoors.
@@ -355,6 +366,7 @@ namespace Portal
 		friend struct WorldLightsClearedHook;
 		friend struct InteriorDetachHook;
 		friend struct InteriorDemoteHook;
+		friend struct RoomLeftDetachHook;
 		friend struct RoomAttachHook;
 		friend struct RoomFinishHook;
 		std::vector<RE::NiPointer<RE::NiAVObject>> parked;  // cells' 3D hidden by SetParked

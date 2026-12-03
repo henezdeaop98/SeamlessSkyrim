@@ -2869,6 +2869,13 @@ namespace
 			// The player arrived in another space (a door transition, a teleport): the engine owns the
 			// cells there now. Walking from one exterior cell into the next is not that.
 			const auto portal = GetActive();
+			// Told late, after a seamless crossing (Travel's iDelayCellEvents): that crossing let go of
+			// what was shown at the doorway already, and its arrival has attached the space walked out
+			// of since. Let go again here, the street was released (~29 ms) and attached again (~13 ms)
+			// two frames after every walk into a building.
+			if (Portal::Travel::TellingCrossingEvents()) {
+				return RE::BSEventNotifyControl::kContinue;
+			}
 			if (a_event && a_event->flags.all(RE::BGSActorCellEvent::CellFlag::kEnter) && portal) {
 				const auto* cell = RE::TESForm::LookupByID<RE::TESObjectCELL>(a_event->cellID);
 				// Through a city gate the player arrives in the portal's worldspace, not necessarily

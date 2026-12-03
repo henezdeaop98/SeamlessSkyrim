@@ -48,6 +48,9 @@ namespace Portal::Travel
 	[[nodiscard]] bool ArrivalFramePending();
 	// A crossing is carried out right after the frame being drawn now is presented.
 	[[nodiscard]] bool CrossingPending();
+	// True while the cell and location events of a seamless crossing are told late (iDelayCellEvents):
+	// the crossing let go of the space shown behind its door itself, at the doorway.
+	[[nodiscard]] bool TellingCrossingEvents();
 
 	// The door the player last came out of through a seamless crossing, in the space they are in;
 	// 0 once they have walked away from it.

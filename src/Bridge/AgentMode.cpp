@@ -1,4 +1,5 @@
 #include "Bridge/AgentMode.h"
+#include "Paths.h"
 
 #include <Windows.h>
 #include <deque>
@@ -92,9 +93,16 @@ namespace AgentMode
 		}
 	}
 
+	// Crossing branch: also from SeamlessSkyrim.ini ([Agent] bEnabled, sLoadSave), for a game launched
+	// through a mod manager, which can't be given the environment variables.
+	std::filesystem::path IniFile()
+	{
+		return Paths::PluginDirectory() / "SeamlessSkyrim.ini";
+	}
+
 	bool Enabled()
 	{
-		static const bool enabled = EnvFlag("SEAMLESS_AGENT");
+		static const bool enabled = EnvFlag("SEAMLESS_AGENT") || ::GetPrivateProfileIntW(L"Agent", L"bEnabled", 0, IniFile().c_str()) != 0;
 		return enabled;
 	}
 
@@ -224,8 +232,15 @@ namespace AgentMode
 	void InstallAutoLoad()
 	{
 		char value[260]{};
-		if (!Enabled() || ::GetEnvironmentVariableA("SEAMLESS_AGENT_LOAD", value, sizeof(value)) == 0 || !value[0]) {
+		if (!Enabled()) {
 			return;
+		}
+		if (::GetEnvironmentVariableA("SEAMLESS_AGENT_LOAD", value, sizeof(value)) == 0 || !value[0]) {
+			const auto ini = IniFile().string();
+			::GetPrivateProfileStringA("Agent", "sLoadSave", "", value, sizeof(value), ini.c_str());
+			if (!value[0]) {
+				return;
+			}
 		}
 		autoLoad.save = value;
 		auto* ui = RE::UI::GetSingleton();

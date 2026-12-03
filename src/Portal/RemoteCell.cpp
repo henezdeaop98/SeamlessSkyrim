@@ -217,6 +217,8 @@ namespace Portal
 		LightScene::Dispose(handedLights);
 		LightScene::Dispose(handedRoomLights);
 		handedRoomShadowLights.clear();
+		LightScene::Dispose(leftRoomLights);
+		leftRoomShadowLights.clear();
 	}
 
 	RE::NiNode* RemoteCell::KeptRoot()
@@ -229,18 +231,24 @@ namespace Portal
 
 	void RemoteCell::TakeRoomLights(RE::ShadowSceneNode* a_scene, const RE::NiAVObject* a_cell3D)
 	{
-		LightScene::Dispose(handedRoomLights);
-		handedRoomShadowLights.clear();
+		TakeLightsUnder(a_scene, a_cell3D, handedRoomLights, handedRoomShadowLights);
+	}
+
+	void RemoteCell::TakeLightsUnder(RE::ShadowSceneNode* a_scene, const RE::NiAVObject* a_cell3D, std::vector<RE::NiPointer<RE::BSLight>>& a_lights,
+		std::vector<RE::NiPointer<RE::BSLight>>& a_shadowLights)
+	{
+		LightScene::Dispose(a_lights);
+		a_shadowLights.clear();
 		// Not the player's own (a torch, a spell in hand): the engine makes those where the player is.
 		auto*      player = RE::PlayerCharacter::GetSingleton();
 		const auto ofRoom = [&](const RE::BSLight* a_light) {
 			return LightScene::LightUnder(a_light, a_cell3D) && !LightScene::LightUnder(a_light, player->Get3D(false)) && !LightScene::LightUnder(a_light, player->Get3D(true));
 		};
-		handedRoomLights = LightScene::Take(a_scene, ofRoom);
+		a_lights = LightScene::Take(a_scene, ofRoom);
 		// Left in the scene, whose own removal lets go of their shadow maps.
 		for (auto& light : a_scene->GetRuntimeData().activeShadowLights) {
 			if (light && ofRoom(light.get())) {
-				handedRoomShadowLights.emplace_back(light.get());
+				a_shadowLights.emplace_back(light.get());
 			}
 		}
 	}
@@ -350,8 +358,13 @@ namespace Portal
 		}
 		const auto key = [](std::int32_t a_x, std::int32_t a_y) { return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a_x)) << 32) | static_cast<std::uint32_t>(a_y); };
 		std::unordered_map<std::uint64_t, const RE::TESObjectCELL*> byCoordinates;
+		// Not the worldspace's sky cell (made at run time, FF000F5B in Tamriel): it has no place but
+		// reads as (0,0), so every persistent reference round the middle of the map was taken for the
+		// street's: walking into Bleak Falls Barrow loaded 103 of them (moss, rubble, pines by
+		// Whiterun, 10 km off) in the crossing's frame, 315 ms.
+		auto* skyCell = world->GetSkyCell();
 		for (auto* cell : a_cells) {
-			if (auto* coordinates = cell->IsInteriorCell() ? nullptr : cell->GetCoordinates()) {
+			if (auto* coordinates = cell->IsInteriorCell() || cell == skyCell ? nullptr : cell->GetCoordinates()) {
 				byCoordinates.emplace(key(coordinates->cellX, coordinates->cellY), cell);
 			}
 		}
@@ -539,14 +552,17 @@ namespace Portal
 			const auto ofCell = [&](const RE::BSLight* a_light) { return LightScene::LightUnder(a_light, cell3D.get()); };
 			adoptedLights += LightScene::Give(scene.get(), handedLights, ofCell);
 			adoptedLights += LightScene::Give(scene.get(), handedRoomLights, ofCell);
-			std::erase_if(handedRoomShadowLights, [&](const RE::NiPointer<RE::BSLight>& a_light) {
-				if (!ofCell(a_light.get())) {
-					return false;
-				}
-				lateLights.push_back(a_light);
-				++adoptedLights;
-				return true;
-			});
+			adoptedLights += LightScene::Give(scene.get(), leftRoomLights, ofCell);
+			for (auto* shadowLights : { &handedRoomShadowLights, &leftRoomShadowLights }) {
+				std::erase_if(*shadowLights, [&](const RE::NiPointer<RE::BSLight>& a_light) {
+					if (!ofCell(a_light.get())) {
+						return false;
+					}
+					lateLights.push_back(a_light);
+					++adoptedLights;
+					return true;
+				});
+			}
 		} else {
 			loadTempData(a_cell);
 			attachingRemote = true;
@@ -2657,6 +2673,35 @@ namespace Portal
 		static inline REL::Relocation<decltype(Thunk)> func;
 	};
 
+	// TES::SetCurrentCell (ID 13316) + 0x3A1: from one interior into another, the room walked out of is
+	// detached (ID 19130 (cell, true)), and the space behind the door come out of attached it again
+	// in the frame of arrival: each of its references' detach and attach events went to every mod's
+	// sink, its actors left the high process and came back, its lights were made anew. Kept attached
+	// instead (RemoteCell::keepInteriorOnExit), as on walking out (InteriorDetachHook): off the
+	// engine's root, its lights out of the world scene, taken as it is by AttachOne. Read off AE
+	// 1.6.1170 and 1.7.104 (the same offset; the world scene's room graph and light update just
+	// before, at + 0x37C and + 0x38A). No call to demote the room's actors follows here.
+	struct RoomLeftDetachHook
+	{
+		static void Thunk(RE::TESObjectCELL* a_cell, bool a_unload)
+		{
+			if (!RemoteCell::keepRoomLeft || !RemoteCell::keepInteriorOnExit || !a_cell || !a_cell->IsInteriorCell() || a_cell->cellState.get() != RE::TESObjectCELL::CellState::kAttached) {
+				func(a_cell, a_unload);
+				return;
+			}
+			RE::NiPointer<RE::NiAVObject> cell3D(a_cell->GetRuntimeData().loadedData->cell3D);
+			if (RemoteCell::moveLights) {
+				RemoteCell::TakeLightsUnder(RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0], cell3D.get(), RemoteCell::leftRoomLights,
+					RemoteCell::leftRoomShadowLights);
+			}
+			cell3D->parent->DetachChild(cell3D.get());
+			RemoteCell::KeptRoot()->AttachChild(cell3D.get(), true);
+			RemoteCell::keptGrid.push_back(a_cell);
+			logger::info("portal: {} walked out of into another interior kept attached; {} light(s) held", Probe::DescribeCell(a_cell), RemoteCell::leftRoomLights.size());
+		}
+		static inline REL::Relocation<decltype(Thunk)> func;
+	};
+
 	// TES::SetCurrentCell (ID 13316) + 0x66B: the cell walked into is attached under the engine's root
 	// (ID 18976). For a room handed over attached (Release), only what that does beyond the attach:
 	// the cell's 3D under the root, its Havok world active (18976 + 0xCE), its room graph in the
@@ -3016,6 +3061,19 @@ namespace Portal
 			REL::Relocation<std::uintptr_t> detachSite{ REL::RelocationID(13171, 13316), offset };
 			Hooks::RequireCall(detachSite.address(), REL::RelocationID(18655, 19130), "portal: grid detach on walking in");
 			GridDetachHook::func = SKSE::GetTrampoline().write_call<5>(detachSite.address(), GridDetachHook::Thunk);
+		}
+		// Only where the site was read (AE 1.6.629 and later). Elsewhere, or with another mod's patch
+		// there, the room walked out of is detached and attached again as before: logged, not stopped.
+		if (REL::Module::IsAE() && REL::Module::get().version() >= SKSE::RUNTIME_SSE_1_6_629) {
+			REL::Relocation<std::uintptr_t> roomLeft{ REL::ID(13316), 0x3A1 };
+			const auto*                     code = reinterpret_cast<const std::uint8_t*>(roomLeft.address());
+			const auto                      target = code[0] == 0xE8 ? roomLeft.address() + 5 + *reinterpret_cast<const std::int32_t*>(code + 1) : 0;
+			if (target == REL::ID(19130).address()) {
+				RoomLeftDetachHook::func = SKSE::GetTrampoline().write_call<5>(roomLeft.address(), RoomLeftDetachHook::Thunk);
+				roomToRoomHook = true;
+			} else {
+				logger::warn("portal: the room walked out of into another interior isn't kept: no call to ID 19130 at ID 13316 + 0x3A1");
+			}
 		}
 	}
 }
