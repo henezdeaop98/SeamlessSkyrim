@@ -13,6 +13,7 @@
 #include "Portal/ItemTravel.h"
 #include "Portal/LightScene.h"
 #include "Portal/NpcTravel.h"
+#include "Portal/PlayerSpace.h"
 #include "Probe.h"
 #include "Render/Backend.h"
 
@@ -1233,6 +1234,7 @@ namespace Portal::Travel
 {
 	void Install()
 	{
+		Portal::PlayerSpace::Install();
 		{
 			// Unlisted: the way back to the engine detaching (and, through a gate, purging) what is
 			// left behind, should keeping it attached turn out to go wrong in someone's game.
@@ -1327,6 +1329,11 @@ namespace Portal::Travel
 	bool ArrivalFramePending()
 	{
 		return arrivalFrame.load();
+	}
+
+	bool SeamlessCrossingInProgress()
+	{
+		return seamlessTeleport;
 	}
 
 	bool TellingCrossingEvents()

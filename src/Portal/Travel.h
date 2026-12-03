@@ -51,6 +51,8 @@ namespace Portal::Travel
 	// True while the cell and location events of a seamless crossing are told late (iDelayCellEvents):
 	// the crossing let go of the space shown behind its door itself, at the doorway.
 	[[nodiscard]] bool TellingCrossingEvents();
+	// True while the engine's teleport carries out a seamless crossing we queued.
+	[[nodiscard]] bool SeamlessCrossingInProgress();
 
 	// The door the player last came out of through a seamless crossing, in the space they are in;
 	// 0 once they have walked away from it.
