@@ -2,6 +2,8 @@
 
 ## Latest
 
+- Higher frame rate indoors looking out through a doorway, which no longer drops the longer you
+  play.
 - The street seen from inside reaches as far round as outside (your `uGridsToLoad`), without a ring
   of gaps round it.
 - The street seen from inside has its distant mountains and land behind it.

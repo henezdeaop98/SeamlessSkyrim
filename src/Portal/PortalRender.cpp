@@ -236,9 +236,12 @@ namespace
 
 	// Alpha-tested lighting techniques the game's shaders have no alpha-test variant of (parallax:
 	// Riverwood's inn's pelts and rugs), found by LightingTechniqueHook; the portal pass draws them
-	// without the bit.
+	// without the bit. Kept as DrawPassHook sees the technique before adding the bit: SetupTechnique
+	// is handed a different value, and a list of those never matched, so it grew by every such
+	// pass of every frame and its search came to take most of the doorway's frame time.
 	std::vector<std::uint32_t> noAlphaTestVariant;
 	bool                       alphaTestBitAdded = false;  // by DrawPassHook, for the pass being drawn
+	std::uint32_t              techniqueBeforeBit = 0;     // the technique DrawPassHook added it to
 
 	// BSLightingShader::SetupTechnique: false when the shader has no variant for the technique, and
 	// the pass is then not drawn at all, without a word. The game's shaders load their variants as
@@ -257,7 +260,7 @@ namespace
 				return false;
 			}
 			const auto without = a_technique & ~kBit;
-			noAlphaTestVariant.push_back(without);
+			noAlphaTestVariant.push_back(techniqueBeforeBit);
 			logger::info("portal: no alpha-test variant of lighting technique {:X}; the portal pass draws it without the alpha test", without);
 			return func(a_shader, without);
 		}
@@ -335,6 +338,7 @@ namespace
 			// Community Shaders' lighting shader tests alpha in its own pass already.
 			if (inPortalSubmit && a_alphaTest && ::Render::Backend::GameShaders() && a_pass && a_pass->shader &&
 				a_pass->shader->shaderType.get() == RE::BSShader::Type::Lighting && !std::ranges::contains(noAlphaTestVariant, a_technique)) {
+				techniqueBeforeBit = a_technique;
 				a_technique |= static_cast<std::uint32_t>(RE::BSLightingShader::TechniqueFlag::kDoAlphaTest);
 				alphaTestBitAdded = true;
 			}
