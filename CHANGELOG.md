@@ -2,6 +2,8 @@
 
 ## Latest
 
+- Without Community Shaders, a room seen through its doorway has the shadows of its fire and
+  candles (the Sleeping Giant Inn; not on SE 1.5.97).
 - Without Community Shaders, rugs and pelts inside a building no longer go missing from its
   open doorway with merging switched off (the Sleeping Giant Inn).
 - Walking through a door while it stands open, its leaf no longer jumps to the other side of the

@@ -32,6 +32,9 @@ namespace
 	constexpr std::uint32_t kPortalSceneSlot = 3;
 	constexpr int           kMaxPointLights = 7;  // three technique bits; the shader's arrays hold 7
 
+	// SetPortalShadowLights: at most four, one per mask channel. Render thread.
+	std::vector<RE::BSShadowLight*> mappedShadowLights;
+
 	std::mutex                            lightingLock;
 	std::optional<std::array<float, 19>> mergedLighting;  // under lightingLock
 	std::optional<std::array<float, 10>> mergedFog;       // under lightingLock
@@ -279,6 +282,12 @@ namespace
 
 namespace Render::Native
 {
+	void SetPortalShadowLights(std::span<RE::BSShadowLight* const> a_lights)
+	{
+		SEAMLESS_ASSERT(a_lights.size() <= 4);
+		mappedShadowLights.assign(a_lights.begin(), a_lights.end());
+	}
+
 	LightingSwap::LightingSwap(RE::BSShader* a_shader, RE::BSRenderPass* a_pass)
 	{
 		if (storageInUse || !a_pass || !a_pass->geometry || a_pass->numLights < 1 || !a_pass->sceneLights || !a_pass->sceneLights[0]) {
@@ -350,12 +359,18 @@ namespace Render::Native
 		if (portalScene) {
 			s.lights[0] = a_pass->sceneLights[0];
 			const int count = PickLights(portalScene, a_pass->geometry, s.lights + 1);
-			// No shadow maps for these: a shadow-casting light would shine through walls, so it is
-			// dimmed by how much of it reaches the shape (LightOcclusion), as the fork does.
+			// The shader takes the first numShadowLights point lights as the shadow lights, each
+			// through its mask channel (the light's maskIndex, ID 107313).
+			const auto mapped = [](RE::BSLight* a_light) {
+				return std::ranges::contains(mappedShadowLights, a_light);
+			};
+			const auto shadowCount = static_cast<std::uint32_t>(std::stable_partition(s.lights + 1, s.lights + 1 + count, mapped) - (s.lights + 1));
+			// Shadow lights without a map of this pass: a shadow-casting light would shine through
+			// walls, so it is dimmed by how much of it reaches the shape (LightOcclusion), as the fork does.
 			for (int i = 0; i < count; ++i) {
 				auto* ni = s.lights[1 + i]->light.get();
 				float factor = scale;
-				if (s.lights[1 + i]->IsShadowLight()) {
+				if (static_cast<std::uint32_t>(i) >= shadowCount && s.lights[1 + i]->IsShadowLight()) {
 					factor *= Portal::LightOcclusion::Visibility(a_pass->geometry, ni);
 				}
 				if (factor != 1.0f) {
@@ -366,8 +381,8 @@ namespace Render::Native
 			}
 			a_pass->sceneLights = s.lights;
 			a_pass->numLights = static_cast<std::uint8_t>(1 + count);
-			a_pass->numShadowLights = 0;
-			s.shader->currentRawTechnique = (s.technique & ~0x1F8u) | (static_cast<std::uint32_t>(count) << 3);
+			a_pass->numShadowLights = static_cast<std::uint8_t>(shadowCount);
+			s.shader->currentRawTechnique = (s.technique & ~0x1F8u) | (static_cast<std::uint32_t>(count) << 3) | (shadowCount << 6);
 			stats.lightsGiven += count;
 		}
 		if (lighting) {

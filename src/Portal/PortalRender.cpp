@@ -23,6 +23,8 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <directxtk/ScreenGrab.h>
+#include <wincodec.h>
 
 #pragma comment(lib, "d3dcompiler.lib")
 
@@ -136,6 +138,8 @@ namespace
 	// understood yet: the portal pass has drawn render passes that were already returned to the
 	// pool (shader gone), which crashed in the hooks further down. Skip those and say so.
 	std::atomic_bool inPortalSubmit = false;
+	// The portal pass reads the room's own shadow lights' mask (BuildRoomLightMask, indoors).
+	bool portalRoomMask = false;
 	std::uint32_t    skippedFreedPasses = 0;
 	std::uint32_t    freedPassesThisSubmit = 0;
 	// Passes drawn by the current portal submit. The batch renderer walks a group's passes along
@@ -264,9 +268,6 @@ namespace
 	{
 		static void Thunk(RE::BSRenderPass* a_pass, std::uint32_t a_technique, bool a_alphaTest, std::uint32_t a_renderFlags)
 		{
-			if (inPortalSubmit && logPassesNext && a_pass && a_pass->geometry) {
-				loggedPasses[std::format("{} [{:X}]", a_pass->geometry->name.c_str(), a_technique)]++;
-			}
 			// A pass whose memory went back to the pool may still name a "shader" that is garbage
 			// by now (its vtable 0: crashed walking out of the Sleeping Giant with the street
 			// behind the door; or a pointer into nothing: crashed reading it).
@@ -314,6 +315,19 @@ namespace
 				using Flag = RE::BSLightingShader::TechniqueFlag;
 				a_technique |= static_cast<std::uint32_t>(Flag::kShadowDir) | static_cast<std::uint32_t>(Flag::kDefShadow);
 			}
+			// The room's shadow lights read their mask channels only with kDefShadow, and the
+			// technique setup (ID 107297) binds the mask (PS t14) only with it and a shadow light
+			// count (raw bits 8:6) or kShadowDir. The portal's shapes have no shadow light of their
+			// own (the light swap gives them theirs, NativeLighting): one is counted here, and the
+			// swap sets the real count before the lights are uploaded. The technique ID is the raw
+			// technique plus 0x4800002D (ID 107297 + 0xC), so the bits are tested on the raw one.
+			if (inPortalSubmit && portalRoomMask && a_pass && a_pass->shader && a_pass->shader->shaderType.get() == RE::BSShader::Type::Lighting) {
+				constexpr std::uint32_t kTechniqueBase = 0x4800002D;
+				a_technique |= static_cast<std::uint32_t>(RE::BSLightingShader::TechniqueFlag::kDefShadow);
+				if ((((a_technique - kTechniqueBase) >> 6) & 7u) == 0) {
+					a_technique += 1u << 6;
+				}
+			}
 			// The game's own lighting shader leaves alpha-tested shapes (leaves, grass and flower
 			// cards) to the main view's depth prepass, which cuts them, and then draws them with depth
 			// test EQUAL. The portal pass has no prepass: through a gate every bush was a solid card.
@@ -333,6 +347,10 @@ namespace
 				a_pass->shader->shaderType.get() == RE::BSShader::Type::Lighting && Portal::Manager::IsMergedShape(a_pass->geometry)) {
 				using Flag = RE::BSLightingShader::TechniqueFlag;
 				a_technique |= static_cast<std::uint32_t>(Flag::kShadowDir) | static_cast<std::uint32_t>(Flag::kDefShadow);
+			}
+			// The technique as drawn, after the changes above.
+			if (inPortalSubmit && logPassesNext && a_pass && a_pass->geometry) {
+				loggedPasses[std::format("{} [{:X}]", a_pass->geometry->name.c_str(), a_technique)]++;
 			}
 			func(a_pass, a_technique, a_alphaTest, a_renderFlags);
 			alphaTestBitAdded = false;
@@ -394,6 +412,7 @@ namespace
 		bool  communityShaders = true;
 		bool  precipitation = true;   // rain and snow in the portal pass of an outdoor space
 		bool  sunShadows = true;      // the sun's shadows in the portal pass of an outdoor space
+		bool  roomShadows = true;     // the shadows of an interior's own lights in its portal pass
 		bool  tintDoorway = false;    // the doorway's picture tinted red: tells which flashes are in it
 		// Switches for finding a whole-screen flash (the in-game menu): each leaves one part out.
 		bool  skipPortalPass = false;   // no portal pass, nothing in the doorway
@@ -1535,6 +1554,194 @@ namespace
 		::Render::Backend::SetPortalShadows(light, portalShadowMaps[0].depthSRV, portalShadowMaps[1].depthSRV);
 	}
 
+	// ---- the shadows of the room's own lights behind a door (a fire, candles) --------------------
+	// The engine draws its shadow lights' maps and their channels of the shadow mask for the main
+	// view only (ID 107132 accumulates them, ID 107133 renders, ID 107141 builds the mask), so
+	// through a doorway a room's fire lit everything as if nothing stood in its way, and its lights
+	// read whatever the street's mask held in their channel. The room's light scene runs the same
+	// steps with the portal camera: each light is given its slots in the scene's table of shadow
+	// maps (ID 106365) and a mask channel, culls the scene (Accumulate with the scene to cull) and
+	// renders, into a shadow map array of our own; after the portal's depth prepass the engine's own
+	// mask step draws each light's channel from that depth, into a mask of our own. AE only: the
+	// SE IDs of the mask step (ID 107141) and its light scene (ID 415033) aren't known.
+	std::vector<RE::BSShadowLight*>  roomShadowLights;  // this frame's, in their mask channels' order
+	RE::BSGraphics::DepthStencilData roomShadowMaps;
+	RE::BSGraphics::RenderTargetData roomMask;
+	// Diagnostics (bridge portal_light_debug saveRoomMask): the next room mask saved to this file.
+	std::wstring roomMaskFile;
+
+	// A colour target of ours made like the engine's a_like. Made anew when the engine's has changed.
+	void EnsureOwnColor(RE::BSGraphics::RenderTargetData& a_ours, const RE::BSGraphics::RenderTargetData& a_like)
+	{
+		SEAMLESS_ASSERT(a_like.texture);
+		const auto desc = DescOf(a_like.texture);
+		if (a_ours.texture && SameTexture(DescOf(a_ours.texture), desc)) {
+			return;
+		}
+		ReleaseView(a_ours.RTV);
+		ReleaseView(a_ours.SRV);
+		ReleaseView(a_ours.texture);
+		ID3D11Device* device = nullptr;
+		reinterpret_cast<ID3D11DeviceContext*>(RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().context)->GetDevice(&device);
+		ID3D11Texture2D* texture = nullptr;
+		const HRESULT    created = device->CreateTexture2D(&desc, nullptr, &texture);
+		SEAMLESS_ASSERT(SUCCEEDED(created));
+		a_ours.texture = reinterpret_cast<REX::W32::ID3D11Texture2D*>(texture);
+		const auto rtv = [&](ID3D11Texture2D* t, const D3D11_RENDER_TARGET_VIEW_DESC* d, ID3D11RenderTargetView** v) { return device->CreateRenderTargetView(t, d, v); };
+		const auto srv = [&](ID3D11Texture2D* t, const D3D11_SHADER_RESOURCE_VIEW_DESC* d, ID3D11ShaderResourceView** v) { return device->CreateShaderResourceView(t, d, v); };
+		CloneView<ID3D11RenderTargetView, D3D11_RENDER_TARGET_VIEW_DESC>(a_ours.texture, a_like.RTV, a_ours.RTV, rtv);
+		CloneView<ID3D11ShaderResourceView, D3D11_SHADER_RESOURCE_VIEW_DESC>(a_ours.texture, a_like.SRV, a_ours.SRV, srv);
+		device->Release();
+	}
+
+	// The engine's shadow map array (ID 107604 draws a point or spot light's maps into kSHADOWMAPS,
+	// slices from a pool) holds ours while alive.
+	class RoomShadowMapsInPlace
+	{
+	public:
+		RoomShadowMapsInPlace() :
+			entry(&RE::BSGraphics::Renderer::GetSingleton()->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kSHADOWMAPS]),
+			saved(*entry)
+		{
+			*entry = roomShadowMaps;
+		}
+		~RoomShadowMapsInPlace() { *entry = saved; }
+		RoomShadowMapsInPlace(const RoomShadowMapsInPlace&) = delete;
+		RoomShadowMapsInPlace& operator=(const RoomShadowMapsInPlace&) = delete;
+
+	private:
+		RE::BSGraphics::DepthStencilData* entry;
+		RE::BSGraphics::DepthStencilData  saved;
+	};
+
+	// Before the portal pass: the maps of a_root's shadow lights, for a_camera. True if any light has
+	// shadows to draw (then BuildRoomLightMask must follow: it gives the maps' slices back).
+	bool RenderRoomLightShadows(RE::ShadowSceneNode* a_root, RE::NiCamera* a_camera)
+	{
+		static REL::Relocation<void (*)(RE::ShadowSceneNode*)>                                                clearSlots{ REL::ID(106367) };
+		static REL::Relocation<void (*)(RE::ShadowSceneNode*, RE::BSShadowLight*, std::uint32_t, std::uint32_t)> assignSlots{ REL::ID(106365) };
+		static REL::Relocation<std::uint32_t*> screenWidth{ REL::ID(411459) };
+		static REL::Relocation<std::uint32_t*> screenHeight{ REL::ID(411460) };
+		clearSlots(a_root);
+		roomShadowLights.clear();
+		EnsureOwnDepth(roomShadowMaps, RE::BSGraphics::Renderer::GetSingleton()->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kSHADOWMAPS]);
+		std::uint32_t slot = 0;
+		for (auto& light : a_root->GetRuntimeData().activeShadowLights) {
+			// The mask has four channels.
+			if (roomShadowLights.size() == 4) {
+				break;
+			}
+			// Aims the light's own cameras; false when its light can't reach what a_camera sees.
+			if (!light->UpdateCamera(a_camera)) {
+				continue;
+			}
+			auto& data = light->GetRuntimeData();
+			assignSlots(a_root, light.get(), slot, light->shadowMapCount);
+			data.maskIndex = static_cast<std::uint32_t>(roomShadowLights.size());
+			// The part of the screen its mask channel is drawn in (ID 107137 projects the light's
+			// sphere; the whole screen when the camera is inside it): all of it, the doorway's scissor
+			// cuts it down.
+			data.projectedBoundingBox = { 0, *screenWidth, *screenHeight, 0 };
+			for (auto& descriptor : data.shadowmapDescriptors) {
+				descriptor.shaderAccumulator->GetRuntimeData().activeShadowSceneNode = a_root;
+			}
+			// A spot light's cull ignores the scene given it and takes the one its scene graph index
+			// names (ID 107602 + 0x156): the room's lights came from the world scene and kept its
+			// index, and culled the street around the room's coordinates, into an empty map.
+			SEAMLESS_ASSERT(RE::BSShaderManager::State::GetSingleton().shadowSceneNode[Portal::LightScene::kSlot] == a_root);
+			const auto ownIndex = data.sceneGraphIndex;
+			data.sceneGraphIndex = Portal::LightScene::kSlot;
+			const auto first = slot;
+			light->Accumulate(slot, data.maskIndex, a_root);
+			data.sceneGraphIndex = ownIndex;
+			SEAMLESS_ASSERT(slot == first + light->shadowMapCount);
+			roomShadowLights.push_back(light.get());
+		}
+		if (roomShadowLights.empty()) {
+			return false;
+		}
+		const RoomShadowMapsInPlace maps;
+		std::uint32_t               index = 0;
+		for (auto* light : roomShadowLights) {
+			light->Render(index);
+		}
+		for (auto* light : roomShadowLights) {
+			for (auto& descriptor : light->GetRuntimeData().shadowmapDescriptors) {
+				ResetAccumulator(descriptor.shaderAccumulator.get());
+			}
+		}
+		return true;
+	}
+
+	// After the portal's depth prepass, with its camera's data in place: the room lights' channels of
+	// a mask of our own, by the engine's mask step (it binds the mask target, draws each light of the
+	// scene's table from "the world's depth", and gives the lights' map slices back).
+	void BuildRoomLightMask(RE::ShadowSceneNode* a_root)
+	{
+		static REL::Relocation<void (*)()>                drawMasks{ REL::ID(107141) };
+		static REL::Relocation<RE::ShadowSceneNode**>     maskScene{ REL::ID(415033) };
+		auto&       table = RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().renderTargets;
+		const auto& engineMask = table[RE::RENDER_TARGETS::kSHADOW_MASK];
+		EnsureOwnColor(roomMask, engineMask);
+		const auto                  savedMask = engineMask;
+		auto* const                 savedScene = *maskScene;
+		const RoomShadowMapsInPlace maps;
+		table[RE::RENDER_TARGETS::kSHADOW_MASK].texture = roomMask.texture;
+		table[RE::RENDER_TARGETS::kSHADOW_MASK].RTV = roomMask.RTV;
+		table[RE::RENDER_TARGETS::kSHADOW_MASK].SRV = roomMask.SRV;
+		// The mask step reads "the world's depth" (ID 77457, asked from the utility shader's setup,
+		// not the call site WorldDepthTargetHook covers): it tested the room's lights against the
+		// street's depth, as seen from the player. That entry holds the portal's depth meanwhile.
+		static REL::Relocation<std::uint32_t (*)(void*)> worldDepthTarget{ REL::RelocationID(75650, 77457) };
+		auto&       depths = RE::BSGraphics::Renderer::GetSingleton()->GetDepthStencilData().depthStencils;
+		const auto  worldDepth = worldDepthTarget(RenderTargetManagerObject());
+		const auto  savedWorldDepth = depths[worldDepth];
+		depths[worldDepth] = depths[kDepthTarget];
+		*maskScene = a_root;
+		drawMasks();
+		depths[worldDepth] = savedWorldDepth;
+		if (!roomMaskFile.empty()) {
+			auto*         context = reinterpret_cast<ID3D11DeviceContext*>(RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().context);
+			const HRESULT coInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+			const HRESULT saved = DirectX::SaveWICTextureToFile(context, reinterpret_cast<ID3D11Resource*>(roomMask.texture), GUID_ContainerFormatPng, roomMaskFile.c_str(),
+				&GUID_WICPixelFormat32bppBGRA);
+			if (SUCCEEDED(coInit)) {
+				CoUninitialize();
+			}
+			for (auto* light : roomShadowLights) {
+				const auto& data = light->GetRuntimeData();
+				const auto& first = data.shadowmapDescriptors[0];
+				const auto* box = reinterpret_cast<const std::uint32_t*>(&data.projectedBoundingBox);
+				logger::info("portal: room shadow light '{}' type {}{}{}{} maps {} channel {} first map target {} slice {} box {},{},{},{}", light->light->name.c_str(),
+					light->GetIsFrustumLight() ? "frustum" : "", light->GetIsParabolicLight() ? "parabolic" : "", light->GetIsOmniLight() ? "omni" : "",
+					light->GetIsDirectionalLight() ? "directional" : "", light->shadowMapCount, data.maskIndex, static_cast<int>(first.renderTarget), first.shadowmapIndex,
+					box[0], box[1], box[2], box[3]);
+			}
+			// Each slice of the shadow maps its own file (ScreenGrab saves an array's first only).
+			auto mapsDesc = DescOf(roomShadowMaps.texture);
+			const auto slices = mapsDesc.ArraySize;
+			mapsDesc.ArraySize = 1;
+			mapsDesc.BindFlags = 0;
+			ID3D11Device* device = nullptr;
+			context->GetDevice(&device);
+			for (UINT slice = 0; slice < std::min<UINT>(slices, 4); ++slice) {
+				ID3D11Texture2D* one = nullptr;
+				SEAMLESS_ASSERT(SUCCEEDED(device->CreateTexture2D(&mapsDesc, nullptr, &one)));
+				context->CopySubresourceRegion(one, 0, 0, 0, 0, reinterpret_cast<ID3D11Resource*>(roomShadowMaps.texture), D3D11CalcSubresource(0, slice, mapsDesc.MipLevels), nullptr);
+				const auto    mapsFile = std::filesystem::path(roomMaskFile).replace_extension(std::format(".map{}.dds", slice));
+				const HRESULT mapsSaved = DirectX::SaveDDSTextureToFile(context, one, mapsFile.wstring().c_str());
+				logger::info("portal: room shadow map slice {} ({}x{} format {}) saved to {} (0x{:08X})", slice, mapsDesc.Width, mapsDesc.Height, static_cast<int>(mapsDesc.Format),
+					mapsFile.string(), static_cast<std::uint32_t>(mapsSaved));
+				one->Release();
+			}
+			device->Release();
+			logger::info("portal: room mask saved to {} (0x{:08X})", std::filesystem::path(roomMaskFile).string(), static_cast<std::uint32_t>(saved));
+			roomMaskFile.clear();
+		}
+		*maskScene = savedScene;
+		table[RE::RENDER_TARGETS::kSHADOW_MASK] = savedMask;
+	}
+
 	// Doors standing in the far door's doorway besides the far door itself: a second, ordinary door
 	// in the same frame (Riverwood Trader has one; from outside, the merged room's
 	// HideDoorsInDoorway hides them). Its back face lies on the clip plane at the far door (see
@@ -1819,6 +2026,9 @@ namespace
 		// engine draws the main view's (Main::RenderDepth). Not for a doorway picture's capture.
 		const bool nativeShadows = lightDebug.communityShaders && lightDebug.sunShadows && !a_portal.cell->IsInteriorCell() && !capturing &&
 		                           ::Render::Backend::Current() == ::Render::Backend::Kind::kNative;
+		// An interior's own shadow lights the same way (RenderRoomLightShadows).
+		const bool roomLightShadowsWanted = lightDebug.communityShaders && lightDebug.roomShadows && a_portal.cell->IsInteriorCell() && !capturing &&
+		                                    ::Render::Backend::Current() == ::Render::Backend::Kind::kNative && REL::Module::IsAE();
 		{
 			// NPCs of a remote interior keep NiAVObject::kNotVisible on their 3D root, and the cull
 			// skips them: in the portal the room was empty. Outdoors the flag was clear.
@@ -1848,6 +2058,14 @@ namespace
 			RenderPortalShadows(root, portalCamera.get());
 			Perf::GpuEnd("gpu portal shadows");
 		}
+		bool roomLightShadows = false;
+		if (roomLightShadowsWanted) {
+			const Perf::Scope scope("portal light shadows");
+			Perf::GpuBegin("gpu portal light shadows");
+			roomLightShadows = RenderRoomLightShadows(root, portalCamera.get());
+			Perf::GpuEnd("gpu portal light shadows");
+		}
+		const bool depthPrepass = nativeShadows || roomLightShadows;
 		if (useBackend) {
 			::Render::Backend::SetPortalWorldspace(a_portal.cell->IsInteriorCell() ? nullptr : a_portal.cell->GetRuntimeData().worldSpace);
 		}
@@ -1965,7 +2183,7 @@ namespace
 			shadowState.stateUpdateFlags.set(RE::BSGraphics::ShaderFlags::DIRTY_RASTER_CULL_MODE);
 		}
 		const auto submitFlags = atRenderScale ? LiveRenderFlags() : kRenderFlags;
-		if (nativeShadows) {
+		if (depthPrepass) {
 			{
 				// Culled again into an accumulator in the engine's depth mode (the main view's prepass
 				// accumulator's, ID 415008), which makes the passes the engine's prepass draws. Culled
@@ -1995,14 +2213,25 @@ namespace
 				inPortalSubmit = false;
 				drawnThisSubmit.clear();
 			}
-			auto*      light = root->GetRuntimeData().sunShadowDirLight;
-			const auto desc = DescOf(DrawingTargets().color.texture);
-			const auto view = shadowState.cameraData.getEye();
-			// The bias the shadow maps are compared with, in their depth units.
-			constexpr float kShadowBias = 0.0003f;
-			::Render::Native::BuildPortalShadowMask({ reinterpret_cast<ID3D11ShaderResourceView*>(DrawingTargets().depth.depthSRV),
-				reinterpret_cast<ID3D11ShaderResourceView*>(portalShadowMaps[0].depthSRV), light, &view, shadowState.posAdjust.getEye(), DrawingTargets().pictureWidth,
-				DrawingTargets().pictureHeight, desc.Width, desc.Height, kShadowBias });
+			if (nativeShadows) {
+				auto*      light = root->GetRuntimeData().sunShadowDirLight;
+				const auto desc = DescOf(DrawingTargets().color.texture);
+				const auto view = shadowState.cameraData.getEye();
+				// The bias the shadow maps are compared with, in their depth units.
+				constexpr float kShadowBias = 0.0003f;
+				::Render::Native::BuildPortalShadowMask({ reinterpret_cast<ID3D11ShaderResourceView*>(DrawingTargets().depth.depthSRV),
+					reinterpret_cast<ID3D11ShaderResourceView*>(portalShadowMaps[0].depthSRV), light, &view, shadowState.posAdjust.getEye(), DrawingTargets().pictureWidth,
+					DrawingTargets().pictureHeight, desc.Width, desc.Height, kShadowBias });
+			}
+			if (roomLightShadows) {
+				const Perf::Scope scope("portal light mask");
+				BuildRoomLightMask(root);
+				portalRoomMask = true;
+				// The mask step leaves the mask bound as the colour target and no depth target: the
+				// room was drawn into the mask, and the doorway showed the mask.
+				SetColorTarget(0, kColorTarget, RE::BSGraphics::SRTM_NO_CLEAR, true);
+				SetDepthTarget(kDepthTarget, RE::BSGraphics::SRTM_NO_CLEAR, 0);
+			}
 			// The colour pass then draws on cleared depth, as without the prepass, over a sky drawn
 			// again: tested against the prepass's depth, faces the lighting shader's vertex shader put
 			// a hair further away failed the test, and the prepass's own colour showed there (white
@@ -2016,13 +2245,27 @@ namespace
 		}
 		inPortalSubmit = true;
 		{
+			// The room's lights' mask goes in through the engine's table: the lighting shader's
+			// technique setup (ID 107297 + 0x9C0) binds PS t14 from its entry's view. The light swap
+			// (NativeLighting) makes the room's mapped shadow lights the draws' shadow lights.
+			auto&       maskEntry = RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kSHADOW_MASK];
+			const auto  savedMaskEntry = maskEntry;
+			if (portalRoomMask) {
+				maskEntry.texture = roomMask.texture;
+				maskEntry.RTV = roomMask.RTV;
+				maskEntry.SRV = roomMask.SRV;
+				::Render::Native::SetPortalShadowLights(roomShadowLights);
+			}
 			const Perf::Scope scope("portal submit");
 			Perf::GpuBegin("gpu portal submit");
 			RE::BSGraphics::Renderer::SubmitAccumulator(portalCamera.get(), portalAccumulator.get(), submitFlags);
 			Perf::GpuEnd("gpu portal submit");
+			maskEntry = savedMaskEntry;
+			::Render::Native::SetPortalShadowLights({});
 		}
 		inPortalSubmit = false;
 		::Render::Native::EndPortalShadowMask();
+		portalRoomMask = false;
 		Perf::AddCount("portal passes", static_cast<double>(drawnThisSubmit.size()));
 		// Not for the main view's rain drawn into the picture next (its own pass, see
 		// DrawMainPrecipitation); EndPortalPass puts the world's shadows back.
@@ -3233,6 +3476,10 @@ namespace Portal::Render
 		lightDebug.pointLightScale = a_settings.value("pointLightScale", lightDebug.pointLightScale);
 		lightDebug.precipitation = a_settings.value("precipitation", lightDebug.precipitation);
 		lightDebug.sunShadows = a_settings.value("sunShadows", lightDebug.sunShadows);
+		lightDebug.roomShadows = a_settings.value("roomShadows", lightDebug.roomShadows);
+		if (a_settings.contains("saveRoomMask")) {
+			roomMaskFile = std::filesystem::path(a_settings["saveRoomMask"].get<std::string>()).wstring();
+		}
 		if (a_settings.value("logPasses", false)) {
 			logPassesNext = true;
 		}
@@ -3247,7 +3494,8 @@ namespace Portal::Render
 		}
 		return { { "ambientScale", lightDebug.ambientScale }, { "sunScale", lightDebug.sunScale }, { "communityShaders", lightDebug.communityShaders },
 			{ "shadowLightScale", lightDebug.shadowLightScale }, { "pointLightScale", lightDebug.pointLightScale }, { "pointLights", scene.activeLights.size() },
-			{ "shadowLights", shadowLights }, { "sunShadows", lightDebug.sunShadows } };
+			{ "shadowLights", shadowLights }, { "sunShadows", lightDebug.sunShadows },
+			{ "roomShadows", lightDebug.roomShadows }, { "roomShadowLightsDrawn", roomShadowLights.size() } };
 	}
 
 	// The way the sun's light travels on the street of a_cell (exterior) seen from indoors. Sky

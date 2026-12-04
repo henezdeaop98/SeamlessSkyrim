@@ -45,6 +45,10 @@ namespace Render::Native
 	[[nodiscard]] bool StreetSunOn();
 	void InstallLightingHooks();
 	[[nodiscard]] bool MergedDoorSet();  // NativeMask.cpp: a space is merged in this frame
+	// The portal pass's shadow lights with a shadow map and a mask channel of their own this pass
+	// (PortalRender, an interior's), until called again with none: its shapes get them as shadow
+	// lights, read through the mask, instead of dimmed by how much of them reaches the shape.
+	void SetPortalShadowLights(std::span<RE::BSShadowLight* const> a_lights);
 	[[nodiscard]] json DescribeLighting();
 
 	// Called by NativeMask.cpp's hook on BSLightingShader::SetupGeometry around the engine's own:

@@ -636,6 +636,35 @@ the end. These were expensive to find. Add new ones in the same change that need
     all in shadow): the cascades are drawn for the engine's resolution. Fitted to the doorway's
     narrowed camera instead of the portal camera, the shadows cost 0.3 ms less main thread but
     0.25 ms more GPU (more pixels per caster).
+- **Point and spot shadow lights (AE 1.6.1170 IDs):** the shadow map step (ID 107132) takes each
+  of a scene's `activeShadowLights`:
+  1. `UpdateCamera(camera)` (vtable +0x80) aims the light's own cameras; false when it can't reach
+     the view.
+  2. ID 106365 (scene, light, first slot, count) gives it slots in the scene's table of shadow maps
+     (scene + 0x230, count + 0x240); ID 106367 empties the table and sets each light's `maskIndex`
+     (+0x520) to 0xFF.
+  3. `Accumulate(&slot, channel, scene)` (vtable +0x48) culls the casters and advances the slot.
+  4. `Render(&index)` (vtable +0x50; ID 107604) takes slices of `kSHADOWMAPS` from a pool
+     (ID 391715) when a descriptor's target is -1.
+  - A spot light's Accumulate (ID 107602 + 0x156) ignores the scene it is given. It culls
+    `shadowSceneNode[sceneGraphIndex]` (light + 0x554). A room's lights moved into our scene keep
+    the world's index 0, and so culled the street into an empty map. A point light's (parabolic)
+    culls the scene given.
+  - The mask step (ID 107140 → 107141) walks the scene at ID 415033. It draws each light's channel
+    (colour write mask by `maskIndex`) into `kSHADOW_MASK`, within the light's
+    `projectedBoundingBox` (+0x544: left, right, top, bottom; the whole screen is (0, width,
+    height, 0) from IDs 411459 / 411460). It reads depth from `depthStencils[ID 77457()]` (a
+    different site from the one ID 77456's callers use) and gives the lights' slices back
+    (vtable +0x60). It leaves the mask bound as the colour target with no depth target. SE IDs of
+    107141 and 415033 are not known.
+- **The lighting shader's shadow mask:** `SetupTechnique` (ID 107297 + 0x9C0) binds PS t14 from
+  `renderTargets[kSHADOW_MASK].SRV` (ID 411404). It does so only with `kDefShadow` and either a
+  shadow-light count (raw bits 8:6) or `kShadowDir`. The shader applies the mask only to the first
+  `numShadowLights` point lights, each through channel `maskIndex` (ID 107313 sets
+  `ShadowLightMaskSelect`).
+  - The technique ID the batch renderer hands `SetupTechnique` is the raw technique plus
+    0x4800002D (ID 107297 + 0xC). The low bits carry, so test the light counts after subtracting
+    it.
 - **Vanilla specular has no N·L:** `pow(N·H, shininess)` times the light, so a surface lit at a
   grazing angle (a low sun on tree needles) glints at full strength. In the world the shadow maps
   hide most of it; drawn without them, it shows.

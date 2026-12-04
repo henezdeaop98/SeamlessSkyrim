@@ -74,9 +74,10 @@ the sun, then point lights), how many to upload from bits 3-5 / 6-8 of the shade
 (+0x94; the vertex and pixel shaders don't depend on these bits, ID 108699 / 108700), and the
 directional ambient at ID 390984. For the length of the engine's call these are swapped:
 
-- Portal pass: the nearest lights of the portal light scene that reach the shape (up to 7,
-  shadow-casting ones dimmed by `LightOcclusion`), as the fork's strict-light path does. The
-  engine had paired almost none with the portal's shapes.
+- Portal pass: the nearest lights of the portal light scene that reach the shape (up to 7), as
+  the fork's strict-light path does. The engine had paired almost none with the portal's shapes.
+  The room's shadow lights that have a map in this pass (below) come first, counted as the pass's
+  shadow lights. Other shadow-casting lights are dimmed by `LightOcclusion`.
 - Merged room or street: its own lights (they stay in the portal light scene; left with the
   engine's pairing, the street was lit by the interior's lamps by the door and by none of its
   own), and the sun colour and
@@ -115,6 +116,17 @@ directional ambient at ID 390984. For the length of the engine's call these are 
   the draw applies, and the engine's put back at `RestoreGeometry`. Not for a doorway picture's
   capture. Costs a second cull and a
   depth-only draw of what the gateway shows.
+- Portal pass (a room through its door): the shadows of the room's own lights (a fire, candles),
+  AE only (`RenderRoomLightShadows`, `BuildRoomLightMask`). The engine's own steps are run for
+  the room's light scene and the portal camera (ENGINE.md, "Point and spot shadow lights"):
+  - up to four shadow lights get slots and a mask channel, and are culled and drawn into a
+    shadow-map array of ours;
+  - after the same depth prepass, the engine's mask step draws their channels into a mask of ours.
+    The mask step reads the portal's depth and the room's scene in place of the world's;
+  - during the submit, the mask is in the engine's `kSHADOW_MASK` entry, which `SetupTechnique`
+    binds at t14;
+  - the lighting draws get `kDefShadow` and a shadow count, and the light swap above makes those
+    lights the draws' shadow lights.
 
 Not done natively:
 - Skylighting settle and Sky Sync's sun direction (the computed one is used): Community Shaders
