@@ -413,6 +413,7 @@ namespace
 		bool  precipitation = true;   // rain and snow in the portal pass of an outdoor space
 		bool  sunShadows = true;      // the sun's shadows in the portal pass of an outdoor space
 		bool  roomShadows = true;     // the shadows of an interior's own lights in its portal pass
+		bool  doorwayTone = true;     // the street seen from inside tone mapped with the outdoors' image space
 		bool  tintDoorway = false;    // the doorway's picture tinted red: tells which flashes are in it
 		// Switches for finding a whole-screen flash (the in-game menu): each leaves one part out.
 		bool  skipPortalPass = false;   // no portal pass, nothing in the doorway
@@ -2683,7 +2684,7 @@ namespace
 				float4             Reach;                // the door's leaves swung into the picture end at this plane: xyz normal, w offset, camera-relative; 0 = none
 			};
 			struct Vertex { float4 position : SV_Position; float2 scale : TEXCOORD0; float depth : TEXCOORD1; };
-			struct Pixel { float4 color : SV_Target0; float2 motion : SV_Target1; float depth : SV_Depth; };
+			struct Pixel { float4 color : SV_Target0; float2 motion : SV_Target1; float doorwayDepth : SV_Target2; float depth : SV_Depth; };
 			Vertex VS(float4 position : POSITION, float2 scale : TEXCOORD0) { Vertex v; v.position = position; v.scale = scale; v.depth = position.w; return v; }
 			// The composite fogs the world by view depth (not distance); the doorway at its own depth
 			// matches the wall around it. What lies behind it was fogged by the portal pass.
@@ -2737,6 +2738,7 @@ namespace
 					if (at.w > v.depth)
 						p.depth = at.z / at.w;
 				}
+				p.doorwayDepth = p.depth;
 				return p;
 			}
 		)";
@@ -2799,6 +2801,235 @@ namespace
 		}
 		return true;
 	}
+
+	// ---- the street's own tone map in its doorway --------------------------------------------------
+	// The engine tone maps the whole frame once (ISHDRTonemapBlendCinematic) with the image space of
+	// the player's space. Seen from inside, the street went through the room's: in clear weather
+	// darker than outside (the Sleeping Giant under Helios). The pass is run again with the
+	// outdoors' image space into a target of ours, and put into the frame where the composite drew
+	// the street and nothing has been drawn in front of it since: where the frame's depth is still
+	// the one the composite wrote (doorwayDepth, -1 elsewhere).
+	RE::BSGraphics::RenderTargetData doorwayDepth;  // R32F, the scene's size
+	RE::BSGraphics::RenderTargetData doorwayToned;  // like the tone map's output
+	bool                             doorwayToneDue = false;  // render thread: the composite drew a street into an interior's frame
+	std::array<float, 2>             doorwayViewport{};       // the composite's viewport, in the scene's pixels
+
+	void EnsureDoorwayDepth(const D3D11_TEXTURE2D_DESC& a_scene)
+	{
+		if (doorwayDepth.texture) {
+			const auto desc = DescOf(doorwayDepth.texture);
+			if (desc.Width == a_scene.Width && desc.Height == a_scene.Height) {
+				return;
+			}
+		}
+		ReleaseView(doorwayDepth.RTV);
+		ReleaseView(doorwayDepth.SRV);
+		ReleaseView(doorwayDepth.texture);
+		ID3D11Device* device = nullptr;
+		reinterpret_cast<ID3D11DeviceContext*>(RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().context)->GetDevice(&device);
+		D3D11_TEXTURE2D_DESC desc{};
+		desc.Width = a_scene.Width;
+		desc.Height = a_scene.Height;
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.Format = DXGI_FORMAT_R32_FLOAT;
+		desc.SampleDesc.Count = 1;
+		desc.Usage = D3D11_USAGE_DEFAULT;
+		desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+		ID3D11Texture2D*          texture = nullptr;
+		ID3D11RenderTargetView*   rtv = nullptr;
+		ID3D11ShaderResourceView* srv = nullptr;
+		const bool                made = SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &texture)) && SUCCEEDED(device->CreateRenderTargetView(texture, nullptr, &rtv)) &&
+		                  SUCCEEDED(device->CreateShaderResourceView(texture, nullptr, &srv));
+		SEAMLESS_ASSERT(made);
+		device->Release();
+		doorwayDepth.texture = reinterpret_cast<REX::W32::ID3D11Texture2D*>(texture);
+		doorwayDepth.RTV = reinterpret_cast<REX::W32::ID3D11RenderTargetView*>(rtv);
+		doorwayDepth.SRV = reinterpret_cast<REX::W32::ID3D11ShaderResourceView*>(srv);
+	}
+
+	struct TonePutPipeline
+	{
+		ID3D11VertexShader*      vertexShader = nullptr;
+		ID3D11PixelShader*       pixelShader = nullptr;
+		ID3D11Buffer*            constants = nullptr;
+		ID3D11DepthStencilState* depthState = nullptr;
+		ID3D11RasterizerState*   rasterState = nullptr;
+		ID3D11BlendState*        blendState = nullptr;
+	} tonePut;
+
+	void EnsureTonePutPipeline(ID3D11Device* a_device)
+	{
+		if (tonePut.vertexShader) {
+			return;
+		}
+		static const char source[] = R"(
+			Texture2D<float4> Toned : register(t0);
+			Texture2D<float>  DoorwayDepth : register(t1);
+			Texture2D<float>  SceneDepth : register(t2);
+			cbuffer Put : register(b0) { float4 Scale; };  // xy: the output's pixels to the scene's
+			float4 VS(uint id : SV_VertexID) : SV_Position { float2 uv = float2((id << 1) & 2, id & 2); return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); }
+			float4 PS(float4 position : SV_Position) : SV_Target {
+				int3  at = int3(position.xy * Scale.xy, 0);
+				float doorway = DoorwayDepth.Load(at);
+				if (doorway < 0 || abs(doorway - SceneDepth.Load(at)) > 1e-5)
+					discard;
+				return Toned.Load(int3(position.xy, 0));
+			}
+		)";
+		ID3DBlob* vs = nullptr;
+		ID3DBlob* ps = nullptr;
+		CompileShader(source, sizeof(source) - 1, "SeamlessDoorwayTone", "VS", "vs_5_0", &vs);
+		CompileShader(source, sizeof(source) - 1, "SeamlessDoorwayTone", "PS", "ps_5_0", &ps);
+		D3D11_BUFFER_DESC        buffer{ sizeof(float) * 4, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0 };
+		D3D11_DEPTH_STENCIL_DESC depth{};
+		D3D11_RASTERIZER_DESC    raster{};
+		raster.FillMode = D3D11_FILL_SOLID;
+		raster.CullMode = D3D11_CULL_NONE;
+		D3D11_BLEND_DESC blend{};
+		blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+		const bool made = SUCCEEDED(a_device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &tonePut.vertexShader)) &&
+		                  SUCCEEDED(a_device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &tonePut.pixelShader)) &&
+		                  SUCCEEDED(a_device->CreateBuffer(&buffer, nullptr, &tonePut.constants)) && SUCCEEDED(a_device->CreateDepthStencilState(&depth, &tonePut.depthState)) &&
+		                  SUCCEEDED(a_device->CreateRasterizerState(&raster, &tonePut.rasterState)) && SUCCEEDED(a_device->CreateBlendState(&blend, &tonePut.blendState));
+		SEAMLESS_ASSERT(made);
+		vs->Release();
+		ps->Release();
+	}
+
+	// doorwayToned into a_output where the doorway shows the street.
+	void PutDoorwayTone(ID3D11RenderTargetView* a_output)
+	{
+		auto* renderer = RE::BSGraphics::Renderer::GetSingleton();
+		auto* context = reinterpret_cast<ID3D11DeviceContext*>(renderer->GetRuntimeData().context);
+		ID3D11Device* device = nullptr;
+		context->GetDevice(&device);
+		EnsureTonePutPipeline(device);
+		device->Release();
+		const auto outDesc = DescOf(doorwayToned.texture);
+		struct
+		{
+			ID3D11RenderTargetView*   targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+			ID3D11DepthStencilView*   depthView = nullptr;
+			ID3D11DepthStencilState*  depthState = nullptr;
+			UINT                      stencilRef = 0;
+			ID3D11BlendState*         blendState = nullptr;
+			FLOAT                     blendFactor[4]{};
+			UINT                      sampleMask = 0;
+			ID3D11RasterizerState*    rasterState = nullptr;
+			D3D11_VIEWPORT            viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+			UINT                      viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+			ID3D11VertexShader*       vertexShader = nullptr;
+			ID3D11PixelShader*        pixelShader = nullptr;
+			ID3D11InputLayout*        layout = nullptr;
+			D3D11_PRIMITIVE_TOPOLOGY  topology{};
+			ID3D11ShaderResourceView* textures[3]{};
+			ID3D11Buffer*             constants = nullptr;
+		} saved;
+		context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, saved.targets, &saved.depthView);
+		context->OMGetDepthStencilState(&saved.depthState, &saved.stencilRef);
+		context->OMGetBlendState(&saved.blendState, saved.blendFactor, &saved.sampleMask);
+		context->RSGetState(&saved.rasterState);
+		context->RSGetViewports(&saved.viewportCount, saved.viewports);
+		context->VSGetShader(&saved.vertexShader, nullptr, nullptr);
+		context->PSGetShader(&saved.pixelShader, nullptr, nullptr);
+		context->IAGetInputLayout(&saved.layout);
+		context->IAGetPrimitiveTopology(&saved.topology);
+		context->PSGetShaderResources(0, 3, saved.textures);
+		context->PSGetConstantBuffers(0, 1, &saved.constants);
+
+		{
+			const float scale[4]{ doorwayViewport[0] / outDesc.Width, doorwayViewport[1] / outDesc.Height, 0.0f, 0.0f };
+			D3D11_MAPPED_SUBRESOURCE mapped{};
+			const HRESULT            mappedOk = context->Map(tonePut.constants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+			SEAMLESS_ASSERT(SUCCEEDED(mappedOk));
+			std::memcpy(mapped.pData, scale, sizeof(scale));
+			context->Unmap(tonePut.constants, 0);
+		}
+		ID3D11RenderTargetView* noTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+		context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, noTargets, nullptr);
+		ID3D11ShaderResourceView* inputs[3]{ reinterpret_cast<ID3D11ShaderResourceView*>(doorwayToned.SRV), reinterpret_cast<ID3D11ShaderResourceView*>(doorwayDepth.SRV),
+			reinterpret_cast<ID3D11ShaderResourceView*>(renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN].depthSRV) };
+		context->OMSetRenderTargets(1, &a_output, nullptr);
+		context->PSSetShaderResources(0, 3, inputs);
+		context->PSSetConstantBuffers(0, 1, &tonePut.constants);
+		context->OMSetDepthStencilState(tonePut.depthState, 0);
+		context->OMSetBlendState(tonePut.blendState, nullptr, 0xFFFFFFFF);
+		context->RSSetState(tonePut.rasterState);
+		const D3D11_VIEWPORT viewport{ 0, 0, static_cast<float>(outDesc.Width), static_cast<float>(outDesc.Height), 0, 1 };
+		context->RSSetViewports(1, &viewport);
+		context->VSSetShader(tonePut.vertexShader, nullptr, 0);
+		context->PSSetShader(tonePut.pixelShader, nullptr, 0);
+		context->IASetInputLayout(nullptr);
+		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		context->Draw(3, 0);
+
+		ID3D11ShaderResourceView* noInputs[3]{};
+		context->PSSetShaderResources(0, 3, noInputs);
+		context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, saved.targets, saved.depthView);
+		context->OMSetDepthStencilState(saved.depthState, saved.stencilRef);
+		context->OMSetBlendState(saved.blendState, saved.blendFactor, saved.sampleMask);
+		context->RSSetState(saved.rasterState);
+		context->RSSetViewports(saved.viewportCount, saved.viewports);
+		context->VSSetShader(saved.vertexShader, nullptr, 0);
+		context->PSSetShader(saved.pixelShader, nullptr, 0);
+		context->IASetInputLayout(saved.layout);
+		context->IASetPrimitiveTopology(saved.topology);
+		context->PSSetShaderResources(0, 3, saved.textures);
+		context->PSSetConstantBuffers(0, 1, &saved.constants);
+		for (auto* view : saved.targets) {
+			ReleaseView(view);
+		}
+		ReleaseView(saved.depthView);
+		ReleaseView(saved.depthState);
+		ReleaseView(saved.blendState);
+		ReleaseView(saved.rasterState);
+		ReleaseView(saved.vertexShader);
+		ReleaseView(saved.pixelShader);
+		ReleaseView(saved.layout);
+		for (auto* view : saved.textures) {
+			ReleaseView(view);
+		}
+		ReleaseView(saved.constants);
+	}
+
+	// ID 105674 + 0x178 (AE) calls ImageSpaceManager's effect render (ID 105676: manager, effect,
+	// input target, output target, parameters) for the tone map; Community Shaders hooks the same
+	// call. The tone map takes its settings from the manager's frame data (data.baseData).
+	struct DoorwayToneHook
+	{
+		static void Thunk(RE::ImageSpaceManager* a_manager, std::uint32_t a_effect, std::uint32_t a_input, std::uint32_t a_output, void* a_param)
+		{
+			func(a_manager, a_effect, a_input, a_output, a_param);
+			const auto* outdoors = std::exchange(doorwayToneDue, false) ? Portal::Manager::OutdoorToneData() : nullptr;
+			if (!outdoors) {
+				return;
+			}
+			auto&      frame = a_manager->GetRuntimeData().data.baseData;
+			const auto own = frame;
+			// The outdoors' tone map, brightness and tint; the eye adaptation is the frame's own.
+			frame.hdr.bloomBlurRadius = outdoors->hdr.bloomBlurRadius;
+			frame.hdr.bloomThreshold = outdoors->hdr.bloomThreshold;
+			frame.hdr.bloomScale = outdoors->hdr.bloomScale;
+			frame.hdr.receiveBloomThreshold = outdoors->hdr.receiveBloomThreshold;
+			frame.hdr.white = outdoors->hdr.white;
+			frame.hdr.sunlightScale = outdoors->hdr.sunlightScale;
+			frame.hdr.skyScale = outdoors->hdr.skyScale;
+			frame.cinematic = outdoors->cinematic;
+			frame.tint = outdoors->tint;
+			auto& target = RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().renderTargets[a_output];
+			EnsureOwnColor(doorwayToned, target);
+			const auto engine = target;
+			target.texture = doorwayToned.texture;
+			target.RTV = doorwayToned.RTV;
+			target.SRV = doorwayToned.SRV;
+			func(a_manager, a_effect, a_input, a_output, a_param);
+			target = engine;
+			frame = own;
+			PutDoorwayTone(reinterpret_cast<ID3D11RenderTargetView*>(target.RTV));
+		}
+		static inline REL::Relocation<decltype(Thunk)> func;
+	};
 
 	json DrawDoorQuad(const Active& a_portal)
 	{
@@ -2951,8 +3182,19 @@ namespace
 				context->Unmap(quad.motion, 0);
 			}
 		}
-		ID3D11RenderTargetView* quadTargets[2] = { sceneRTV, withMotion ? motionRTV : nullptr };
-		context->OMSetRenderTargets(withMotion ? 2 : 1, quadTargets, sceneDSV);
+		// The street seen from inside: where it is, for its own tone map (DoorwayToneHook).
+		auto*      toneHere = RE::PlayerCharacter::GetSingleton()->GetParentCell();
+		const bool toned = lightDebug.doorwayTone && toneHere && toneHere->IsInteriorCell() && a_portal.cell && !a_portal.cell->IsInteriorCell();
+		if (toned) {
+			EnsureDoorwayDepth(sceneDesc);
+			if (!std::exchange(doorwayToneDue, true)) {
+				const FLOAT none[4]{ -1.0f, -1.0f, -1.0f, -1.0f };
+				context->ClearRenderTargetView(reinterpret_cast<ID3D11RenderTargetView*>(doorwayDepth.RTV), none);
+			}
+			doorwayViewport = { sceneDesc.Width * scaleX, sceneDesc.Height * scaleY };
+		}
+		ID3D11RenderTargetView* quadTargets[3] = { sceneRTV, withMotion ? motionRTV : nullptr, toned ? reinterpret_cast<ID3D11RenderTargetView*>(doorwayDepth.RTV) : nullptr };
+		context->OMSetRenderTargets(toned ? 3 : withMotion ? 2 : 1, quadTargets, sceneDSV);
 		context->PSSetConstantBuffers(0, 1, &quad.motion);
 		context->PSSetShaderResources(1, 1, &portalDepthSRV);
 		// LESS_EQUAL also with Reverse Z-Buffer: Bottled Shaders turns the states bound with its
@@ -3627,6 +3869,12 @@ namespace Portal::Render
 		REL::Relocation<std::uintptr_t> blended{ REL::RelocationID(100424, 107142), REL::Relocate(0x2B4, 0x2DF) };
 		Hooks::RequireCall(blended.address(), REL::RelocationID(99791, 106438), "portal: the world's blended shapes");
 		BlendedWorldHook::func = trampoline.write_call<5>(blended.address(), BlendedWorldHook::Thunk);
+		// AE only: the effect render's SE ID isn't known.
+		if (REL::Module::IsAE()) {
+			REL::Relocation<std::uintptr_t> tone{ REL::ID(105674), 0x178 };
+			Hooks::RequireCall(tone.address(), REL::RelocationID(105676, 105676), "portal: the tone map's effect render");
+			DoorwayToneHook::func = trampoline.write_call<5>(tone.address(), DoorwayToneHook::Thunk);
+		}
 		for (const auto& [caller, offset] : { std::pair{ REL::RelocationID(98849, 105486), 0x55 }, std::pair{ REL::RelocationID(98937, 105588), 0x87 } }) {
 			REL::Relocation<std::uintptr_t> site{ caller, offset };
 			Hooks::RequireCall(site.address(), REL::RelocationID(98850, 105487), std::format("portal: fade node level of detail in ID {}", caller.id()));
@@ -3726,6 +3974,7 @@ namespace Portal::Render
 		lightDebug.precipitation = a_settings.value("precipitation", lightDebug.precipitation);
 		lightDebug.sunShadows = a_settings.value("sunShadows", lightDebug.sunShadows);
 		lightDebug.roomShadows = a_settings.value("roomShadows", lightDebug.roomShadows);
+		lightDebug.doorwayTone = a_settings.value("doorwayTone", lightDebug.doorwayTone);
 		if (a_settings.contains("saveRoomMask")) {
 			roomMaskFile = std::filesystem::path(a_settings["saveRoomMask"].get<std::string>()).wstring();
 		}

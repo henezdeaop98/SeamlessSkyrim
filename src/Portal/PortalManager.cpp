@@ -3372,6 +3372,11 @@ namespace Portal::Manager
 		return outdoors ? outdoors->hdr.sunlightScale : 1.0f;
 	}
 
+	const RE::ImageSpaceBaseData* OutdoorToneData()
+	{
+		return OutdoorImageSpace();
+	}
+
 	void Update(float a_delta)
 	{
 		renderThread = ::GetCurrentThreadId();

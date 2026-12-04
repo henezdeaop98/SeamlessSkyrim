@@ -128,6 +128,9 @@ namespace Portal::Manager
 	// The outdoor image space's HDR sunlight scale (the engine multiplies the sun by the current
 	// image space's: indoors the room's).
 	[[nodiscard]] float OutdoorSunlightScale();
+	// The outdoors' image space (tone map, brightness, tint): the engine's as last seen outdoors, or
+	// the outdoor weather's. None before either is known.
+	[[nodiscard]] const RE::ImageSpaceBaseData* OutdoorToneData();
 	// Main thread, while StreetMerged: the street's coordinates to the interior's, as it is drawn.
 	[[nodiscard]] const RE::NiTransform& StreetPlacement();
 	// Render: how bright a room's own lights and ambient are drawn right now, merged behind a_door

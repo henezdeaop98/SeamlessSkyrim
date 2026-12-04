@@ -753,6 +753,19 @@ the end. These were expensive to find. Add new ones in the same change that need
   copies of the frame's average luminance adapted at different speeds: once settled the exposure
   is 1. Interiors and the street are each authored to look right as drawn, so a room seen from a
   sunlit street is as bright as from inside it unless something dims it (`RoomLightScale`).
+- **The image space:** `ImageSpaceManager` (ID 414660) + 0xA8 the current base data (a static of
+  the exe), + 0xB0 an override (null unless set), + 0xC8 `data.baseData`, the frame's values: hdr
+  (eye adapt speed, bloom blur radius, bloom threshold, bloom scale, receive bloom threshold,
+  white, sunlight scale, sky scale, eye adapt strength), cinematic (saturation, brightness,
+  contrast), tint (amount, r, g, b), depth of field. A weather's record values are not what runs:
+  the storm's record said brightness 1.4, saturation 0.79; in game the outdoor cinematic was
+  1, 1, 1, as the Sleeping Giant's.
+- **The tone map** is ID 105674 + 0x178 (AE) calling ID 105676 `(ImageSpaceManager*, effect
+  0x1E or 0x22, input target, output target, param)`, which binds the targets and runs the
+  effect's Render with `data.baseData`. Community Shaders hooks the same call. The bloom passes
+  run before it with the frame's bloom settings, so a second tone map can't add another space's
+  bloom: in a storm outdoors (radius 5, threshold 0.1, scale 0.5) the haze it lays over the
+  street is missing from the doorway (radius ~2, threshold ~0.18 near the door).
 - **A street in the world scene** while the player is indoors registers one of its lights anew
   every frame. Adopting each into our scene crashed in the world scene's queued removal
   (ID 106335 → 106342).
