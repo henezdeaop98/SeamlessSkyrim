@@ -493,6 +493,34 @@ namespace
 				result["sky"]["sunFade"] = sun->light->GetLightRuntimeData().fade;
 			}
 			result["lighting"] = Portal::Render::OutdoorLightingProbe();
+			// The weather's rain and snow shapes: culled, where their bound is, and above them.
+			json precip = json::array();
+			for (auto* shape : { sky->precip->currentPrecip.get(), sky->precip->lastPrecip.get() }) {
+				if (!shape) {
+					precip.push_back(nullptr);
+					continue;
+				}
+				std::string culledAt;
+				for (auto* up = shape->parent; up; up = up->parent) {
+					if (up->GetAppCulled()) {
+						culledAt = up->name.c_str();
+					}
+				}
+				const auto& b = shape->worldBound;
+				precip.push_back({ { "name", shape->name.c_str() }, { "culled", shape->GetAppCulled() }, { "culledAbove", culledAt },
+					{ "bound", { b.center.x, b.center.y, b.center.z, b.radius } }, { "flags", shape->GetFlags().underlying() } });
+			}
+			result["sky"]["precip"] = precip;
+			// The sky's weathers, with the plugin each comes from.
+			const auto Weather = [](const RE::TESWeather* a_weather) -> json {
+				if (!a_weather) {
+					return nullptr;
+				}
+				const auto* file = a_weather->GetFile(0);
+				return std::format("{:08X} '{}' {}", a_weather->GetFormID(), a_weather->GetFormEditorID(), file ? file->fileName : "?");
+			};
+			result["sky"]["weathers"] = { { "current", Weather(sky->currentWeather) }, { "last", Weather(sky->lastWeather) }, { "default", Weather(sky->defaultWeather) },
+				{ "override", Weather(sky->overrideWeather) }, { "pct", sky->currentWeatherPct } };
 			// How many of the distant land's, objects' and trees' shapes count as the merged street's.
 			json lodMarked = json::object();
 			const std::pair<const char*, RE::NiAVObject*> lodParts[] = { { "land", RE::BGSTerrainManager::GetLODLandRoot().get() },

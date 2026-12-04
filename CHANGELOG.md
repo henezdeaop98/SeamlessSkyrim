@@ -2,6 +2,8 @@
 
 ## Latest
 
+- With an interior weather mod (Helios), the street seen from inside keeps the outdoor weather's
+  light instead of the room's.
 - The street seen from inside has its road, rocks and porches, instead of black ground under
   floating stones (the Sleeping Giant Inn).
 - Without Community Shaders, a room seen through its doorway has the shadows of its fire and

@@ -469,6 +469,10 @@ namespace
 				context.accumulator.reset(portalAccumulator.get());
 				context.camera.reset(camera);
 				context.scene.reset(shape);
+				// Its bound isn't where it falls: the shader puts the cube round the camera, and the
+				// bound stood some 1600 units off it (+940 on each axis), so the rain was culled
+				// unless the view faced that corner.
+				context.cullMode = RE::BSCullingProcess::BSCPCullingType::kAllPass;
 				RE::BSCullingProcess::Process(context);
 			}
 		}
@@ -840,6 +844,65 @@ namespace
 		RE::NiColor  fogFarColor;
 	};
 
+	// The weather outdoors, also while the player is inside: what the street in a doorway is lit
+	// by. Indoors the sky's weather can be a mod's indoor copy of it (Helios: the same sky and
+	// clouds, a room's light and no rain), and the street through the Sleeping Giant's door was lit
+	// as a room. A weather the sky takes indoors with the clouds of the one recorded is taken for
+	// such a copy and the record kept; one with other clouds is a real change (a weather forced
+	// indoors), and the record follows it. Outdoors it is the sky's.
+	struct OutdoorWeather
+	{
+		RE::TESWeather* current = nullptr;
+		RE::TESWeather* last = nullptr;
+		float           pct = 1.0f;  // how far from last to current (Sky::currentWeatherPct)
+	};
+	OutdoorWeather outdoorWeather;
+
+	bool SameClouds(const RE::TESWeather* a_one, const RE::TESWeather* a_other)
+	{
+		for (std::uint32_t layer = 0; layer < RE::TESWeather::kTotalLayers; ++layer) {
+			if (a_one->cloudTextures[layer].textureName != a_other->cloudTextures[layer].textureName) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	std::string WeatherName(const RE::TESWeather* a_weather)
+	{
+		if (!a_weather) {
+			return "none";
+		}
+		const auto* file = a_weather->GetFile(0);
+		return std::format("{:08X} ({})", a_weather->GetFormID(), file ? file->fileName : "?");
+	}
+
+	// Render thread, each frame before the world is drawn.
+	void TrackOutdoorWeather()
+	{
+		auto* sky = RE::Sky::GetSingleton();
+		auto* here = RE::PlayerCharacter::GetSingleton()->GetParentCell();
+		auto* now = sky->currentWeather;
+		if (!here || !now) {
+			return;
+		}
+		const auto before = outdoorWeather.current;
+		if (!here->IsInteriorCell() || !outdoorWeather.current) {
+			outdoorWeather = { now, sky->lastWeather, sky->currentWeatherPct };
+		} else if (now != outdoorWeather.current && !SameClouds(now, outdoorWeather.current)) {
+			outdoorWeather = { now, outdoorWeather.current, sky->currentWeatherPct };
+		} else {
+			// The sky's transition is the record's only while it runs between copies of the
+			// record's two weathers; otherwise the record's is taken as finished.
+			auto* skyLast = sky->lastWeather;
+			const bool sameTransition = outdoorWeather.last && skyLast && (skyLast == outdoorWeather.last || SameClouds(skyLast, outdoorWeather.last));
+			outdoorWeather.pct = sameTransition ? sky->currentWeatherPct : 1.0f;
+		}
+		if (outdoorWeather.current != before) {
+			logger::info("sky: outdoor weather {} (the sky's {}, {})", WeatherName(outdoorWeather.current), WeatherName(now), here->IsInteriorCell() ? "indoors" : "outdoors");
+		}
+	}
+
 	// Blended the way the sky blends them outdoors (Sky::UpdateColors, ID 26232): between two of the
 	// weather's four colour sets by the hour, and from the previous weather during a transition.
 	// One fixed set per part of the day (the first version) jumped at the boundaries and was far
@@ -848,15 +911,15 @@ namespace
 	std::optional<Outdoors> WeatherLighting()
 	{
 		auto* sky = RE::Sky::GetSingleton();
-		auto* current = sky ? sky->currentWeather : nullptr;
+		auto* current = outdoorWeather.current;
 		if (!current) {
 			return std::nullopt;
 		}
-		auto*                         last = sky->lastWeather;
+		auto*                         last = outdoorWeather.last;
 		RE::Sky::COLOR_BLEND          blend{};
 		RE::TESWeather::ColorTime     time1{};
 		RE::TESWeather::ColorTime     time2{};
-		sky->FillColorBlend(blend, current, sky->currentWeatherPct, time1, time2);
+		sky->FillColorBlend(blend, current, outdoorWeather.pct, time1, time2);
 		const auto color = [&](RE::TESWeather::ColorType a_type) {
 			RE::Sky::COLOR_BLEND colors = blend;
 			sky->FillColorBlendColors(colors, current, last, a_type, time1, time2);
@@ -3179,6 +3242,7 @@ namespace
 			// first pass drawn in a frame. With the portal pass in front, the whole world was
 			// composed with the portal camera's matrices (a ghosted double image).
 			if (!Portal::Travel::ArrivalFramePending()) {
+				TrackOutdoorWeather();
 				CaptureOutdoors();
 				CheckSunDirection();
 			}
@@ -3598,6 +3662,7 @@ namespace Portal::Render
 			return rows;
 		};
 		json result;
+		result["outdoorWeather"] = { { "current", WeatherName(outdoorWeather.current) }, { "last", WeatherName(outdoorWeather.last) }, { "pct", outdoorWeather.pct } };
 		if (const auto weather = WeatherLighting()) {
 			result["weather"] = { { "sun", Rgb(weather->sun) }, { "ambient", Transform(AmbientTransform(weather->ambient)) }, { "skyUpper", Rgb(weather->sky.upper) },
 				{ "fog", { weather->fogNear, weather->fogFar, weather->fogPower, weather->fogMax } }, { "fogNearColor", Rgb(weather->fogNearColor) },

@@ -688,6 +688,12 @@ the end. These were expensive to find. Add new ones in the same change that need
     the precipitation update hand the emitter the wind (ID 26213 -> 18501:
     `windVelocity` = speed x (cos, sin) of the angle, in world coordinates; skipped when speed or
     angle is exactly 0). `Sky::Update` clears the flag at its end. After a load indoors both are 0.
+  - The shape's bound doesn't say where it falls: the shader puts the cube round the camera, and
+    the bound stands some 1600 units off it (+940 on each axis). Culled on it in a view of our
+    own, the rain was drawn only when the view faced that corner; cull it with `kAllPass`.
+  - A mod's interior weather (Helios) replaces the sky's weather indoors through
+    `Sky::overrideWeather` with a copy of the outdoor one: the same cloud textures and colours,
+    the room's light, no precipitation. `Sky::currentWeather` then is the copy, not the outdoors.
   - The occlusion map (ID 26175, from `RenderPlayerView` after the shadow masks) is drawn every
     frame indoors too, from the main view's cull roots, as long as the weather has rain or snow.
     ID 26176 switches it (and clears it once).
