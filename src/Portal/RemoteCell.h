@@ -277,6 +277,9 @@ namespace Portal
 
 		// Exterior cells around the door's (1 = the 3x3 block).
 		static constexpr int kNeighbourRadius = 1;
+		// Around a street seen from inside: the user's loaded grid (uGridsToLoad / 2, 2 = 5x5), as
+		// outdoors. Through a city gate kNeighbourRadius.
+		[[nodiscard]] static int StreetRadius();
 
 	private:
 		std::uint32_t                      generation = 0;

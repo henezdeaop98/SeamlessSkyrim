@@ -629,6 +629,12 @@ namespace Portal
 		}
 	}
 
+	int RemoteCell::StreetRadius()
+	{
+		auto* here = RE::PlayerCharacter::GetSingleton()->GetParentCell();
+		return here && here->IsInteriorCell() ? static_cast<int>(RE::GetINISetting("uGridsToLoad:General")->data.u) / 2 : kNeighbourRadius;
+	}
+
 	bool RemoteCell::Read(RE::TESObjectCELL* a_cell)
 	{
 		if (a_cell->IsInteriorCell()) {
@@ -640,12 +646,13 @@ namespace Portal
 		if (std::exchange(of, a_cell->GetFormID()) != a_cell->GetFormID()) {
 			next = 0;
 		}
-		constexpr int side = 2 * kNeighbourRadius + 1;
+		const int     radius = StreetRadius();
+		const int     side = 2 * radius + 1;
 		auto*         world = a_cell->GetRuntimeData().worldSpace;
 		const auto*   coordinates = a_cell->GetCoordinates();
 		while (next < side * side) {
 			const auto started = std::chrono::steady_clock::now();
-			std::ignore = world->LoadCell(static_cast<std::int16_t>(coordinates->cellX + next % side - kNeighbourRadius), static_cast<std::int16_t>(coordinates->cellY + next / side - kNeighbourRadius));
+			std::ignore = world->LoadCell(static_cast<std::int16_t>(coordinates->cellX + next % side - radius), static_cast<std::int16_t>(coordinates->cellY + next / side - radius));
 			++next;
 			// A cell in memory is only looked up.
 			if (std::chrono::steady_clock::now() - started > std::chrono::microseconds(500)) {
@@ -693,13 +700,16 @@ namespace Portal
 		}
 		AttachOne(a_cell);
 		// Outdoors the doorway looks out over more than the one cell its door is in: an exterior
-		// cell's land and objects only reach to its border, so the neighbours are attached too.
+		// cell's land and objects only reach to its border, so the neighbours are attached too. From
+		// inside as many as the player has round them outdoors: with only the 3x3 block the street
+		// had a ring of gaps, where the distant LOD leaves the whole loaded grid to the real cells.
 		if (!a_cell->IsInteriorCell() && !(debugSkip & 8)) {
-			auto* world = a_cell->GetRuntimeData().worldSpace;
-			auto* coordinates = a_cell->GetCoordinates();
+			auto*     world = a_cell->GetRuntimeData().worldSpace;
+			auto*     coordinates = a_cell->GetCoordinates();
+			const int radius = StreetRadius();
 			if (world && coordinates) {
-				for (int dy = -kNeighbourRadius; dy <= kNeighbourRadius; ++dy) {
-					for (int dx = -kNeighbourRadius; dx <= kNeighbourRadius; ++dx) {
+				for (int dy = -radius; dy <= radius; ++dy) {
+					for (int dx = -radius; dx <= radius; ++dx) {
 						if (!dx && !dy) {
 							continue;
 						}
