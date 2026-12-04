@@ -186,6 +186,13 @@ namespace
 	// the shown one with its doorway off screen) is paused: not stepped, lights not updated, not
 	// drawn, its people not on screen. Facing away, each kept room cost about 1 ms a frame.
 	bool                            pauseUnseen = true;
+	// [Portals] bLiveShapeSpace: which space a shape is in, read off the scene graph (LiveSpaceOf);
+	// 0: from the listing, as before. Read on the main thread only (renderThread, set by Update).
+	bool                            liveShapeSpace = true;
+	DWORD                           renderThread = 0;
+	// [Debug] bDoorwayAudit: the listing's answers compared with the scene graph's, and the merged
+	// rooms' bounds checked (AuditMergedRooms). Diagnostics.
+	bool                            doorwayAudit = false;
 	// Out of sight this long before a room merged beside the shown one pauses, so that looking
 	// around past its doorway doesn't pause and wake it every few frames. Waking is at once.
 	constexpr float                 kPauseAfterSeconds = 0.5f;
@@ -2925,6 +2932,9 @@ namespace Portal::Manager
 		const int keptBefore = static_cast<int>(::GetPrivateProfileIntW(L"Portals", L"iWarmPortals", 2, ini.c_str()));
 		SetShownRooms(static_cast<int>(::GetPrivateProfileIntW(L"Portals", L"iShownRooms", keptBefore, ini.c_str())));
 		pauseUnseen = ::GetPrivateProfileIntW(L"Portals", L"bPauseUnseenRooms", 1, ini.c_str()) != 0;
+		liveShapeSpace = ::GetPrivateProfileIntW(L"Portals", L"bLiveShapeSpace", 1, ini.c_str()) != 0;
+		doorwayAudit = ::GetPrivateProfileIntW(L"Debug", L"bDoorwayAudit", 0, ini.c_str()) != 0;
+		logger::info("portal: shapes' space {}{}", liveShapeSpace ? "read off the scene graph" : "from the listing (bLiveShapeSpace=0)", doorwayAudit ? ", doorway audit on" : "");
 		// Precision patches the engine's world step loop (ID 77851 + 0x407) with a pre-step hook
 		// that takes its own locks for whichever world is stepped; stepping a second world in the
 		// step job deadlocked the game in that hook (main thread waiting for the job, ID 35409).
@@ -3061,6 +3071,8 @@ namespace Portal::Manager
 		void SetShownCells(bool a_shown);
 		bool DoorShut();
 		void PublishRooms();
+		void ForgetSpaces();
+		void AuditMergedRooms(float a_delta);
 		void TakeBeside(const RE::TESObjectCELL* a_cell);
 		void HideBesideOf(const RE::TESObjectCELL* a_cell, std::string_view a_why);
 		bool DemoteShown(RE::TESObjectCELL* a_here, const Active& a_portal);
@@ -3355,6 +3367,9 @@ namespace Portal::Manager
 
 	void Update(float a_delta)
 	{
+		renderThread = ::GetCurrentThreadId();
+		ForgetSpaces();
+		AuditMergedRooms(a_delta);
 		approachLimit.reset();
 		Portal::Doors::UpdatePrompt();
 		ExpireLetGo(a_delta);
@@ -4431,6 +4446,7 @@ namespace Portal::Manager
 
 		void PublishRooms()
 		{
+			ForgetSpaces();
 			roomsBySlot.fill(nullptr);
 			scenesBySlot.fill(nullptr);
 			streetMerged = MergedOutdoors();
@@ -4462,6 +4478,342 @@ namespace Portal::Manager
 			}
 		}
 		std::unordered_set<const RE::BSGeometry*> playerShapes;
+
+		// Which space a shape is in, read off the scene graph when it is drawn: the nearest of the
+		// spaces' roots above it (a merged cell's 3D, the street's distant land and persistent
+		// references, the player's 3D, someone walking through a doorway). The listing (MarkPass)
+		// is taken twice a second, spread over frames: a shape made in between (an NPC's armour or
+		// head loaded late, a weapon drawn, an actor's 3D rebuilt) was the other space's until the
+		// next listing and masked away in the doorway, and a freed shape's address, taken by a new
+		// shape of the other space, kept the old one's answer. Asked several times for every draw:
+		// answers are kept per node until the roots change or the next frame.
+		// [Portals] bLiveShapeSpace=0: the listing decides, as before (for comparing).
+		constexpr std::int8_t kSpaceWorld = -1;
+		constexpr std::int8_t kSpacePlayer = -2;
+
+		// Node to space, open-addressed (as ShapeSet, for the same reason); no erase, cleared whole.
+		class NodeSpaces
+		{
+		public:
+			void Clear()
+			{
+				if (count) {
+					std::ranges::fill(keys, nullptr);
+					count = 0;
+				}
+			}
+
+			void Set(const RE::NiAVObject* a_node, std::int8_t a_space)
+			{
+				if ((count + 1) * 2 > keys.size()) {
+					Grow();
+				}
+				auto i = Index(a_node);
+				while (keys[i] && keys[i] != a_node) {
+					i = (i + 1) & (keys.size() - 1);
+				}
+				if (!keys[i]) {
+					keys[i] = a_node;
+					++count;
+				}
+				spaces[i] = a_space;
+			}
+
+			[[nodiscard]] const std::int8_t* Find(const RE::NiAVObject* a_node) const
+			{
+				for (auto i = Index(a_node); keys[i]; i = (i + 1) & (keys.size() - 1)) {
+					if (keys[i] == a_node) {
+						return &spaces[i];
+					}
+				}
+				return nullptr;
+			}
+
+		private:
+			[[nodiscard]] std::size_t Index(const RE::NiAVObject* a_node) const
+			{
+				return static_cast<std::size_t>((reinterpret_cast<std::uintptr_t>(a_node) * 0x9E3779B97F4A7C15ull) >> (64 - std::countr_zero(keys.size())));
+			}
+
+			void Grow()
+			{
+				auto oldKeys = std::move(keys);
+				auto oldSpaces = std::move(spaces);
+				keys.assign(oldKeys.size() * 2, nullptr);
+				spaces.assign(keys.size(), 0);
+				count = 0;
+				for (std::size_t i = 0; i < oldKeys.size(); ++i) {
+					if (oldKeys[i]) {
+						Set(oldKeys[i], oldSpaces[i]);
+					}
+				}
+			}
+
+			std::vector<const RE::NiAVObject*> keys = std::vector<const RE::NiAVObject*>(64);
+			std::vector<std::int8_t>           spaces = std::vector<std::int8_t>(64);
+			std::size_t                        count = 0;
+		};
+
+		NodeSpaces spaceRoots;
+		NodeSpaces spaceKnown;  // nodes walked since the roots were set, with the space found
+		bool       spaceRootsSet = false;
+
+		// The scene graph or the rooms changed (a new frame, a room merged or let go): set again at
+		// the next question.
+		void ForgetSpaces()
+		{
+			spaceRootsSet = false;
+		}
+
+		struct SpaceMismatches
+		{
+			std::unordered_set<const RE::BSGeometry*> shapes;  // compared, never followed
+			std::array<std::uint32_t, 3>              kinds{};  // room listed but the world's, the world's listed as a room's, player
+			std::vector<std::string>                  samples;
+		} spaceMismatches;
+
+		std::string ObjectOwner(const RE::NiAVObject* a_object)
+		{
+			for (auto* up = a_object; up; up = up->parent) {
+				if (auto* ref = up->GetUserData()) {
+					auto* base = ref->GetBaseObject();
+					return std::format("{:08X} {}", ref->GetFormID(), base && base->GetName() ? base->GetName() : "");
+				}
+			}
+			return "no ref";
+		}
+
+		std::string SpaceName(std::int8_t a_space)
+		{
+			return a_space == kSpaceWorld ? "world" : a_space == kSpacePlayer ? "player" : std::format("room {}", a_space);
+		}
+
+		void NoteSpaceMismatch(const RE::BSGeometry* a_shape, std::int8_t a_listed, std::int8_t a_live)
+		{
+			if (!spaceMismatches.shapes.insert(a_shape).second || spaceMismatches.shapes.size() > 4096) {
+				return;
+			}
+			const int kind = a_listed == kSpacePlayer || a_live == kSpacePlayer ? 2 : a_listed >= 0 ? 0 : 1;
+			++spaceMismatches.kinds[kind];
+			if (spaceMismatches.samples.size() < 10) {
+				spaceMismatches.samples.push_back(std::format("'{}' of {} listed {}, is {}", a_shape->name.c_str(), ObjectOwner(a_shape), SpaceName(a_listed), SpaceName(a_live)));
+			}
+		}
+
+		void SetSpaceRoots()
+		{
+			spaceRoots.Clear();
+			spaceKnown.Clear();
+			spaceRootsSet = true;
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			for (auto* root : { pc->Get3D(false), pc->Get3D(true) }) {
+				if (root) {
+					spaceRoots.Set(root, kSpacePlayer);
+				}
+			}
+			const auto addSpace = [&](int a_slot, const Portal::RemoteCell& a_space) {
+				for (auto* cell : a_space.Cells()) {
+					auto* loaded = cell->GetRuntimeData().loadedData;
+					if (auto* cell3D = loaded ? loaded->cell3D.get() : nullptr) {
+						spaceRoots.Set(cell3D, static_cast<std::int8_t>(a_slot));
+					}
+				}
+			};
+			if (remote.merged && roomsBySlot[0] == primaryRoom.get()) {
+				addSpace(0, remote);
+				// The distant land and objects belong to the street (StartMarkPass).
+				if (MergedOutdoors() && mergedLOD) {
+					spaceRoots.Set(mergedLOD->root.get(), 0);
+					for (const auto& moved : mergedLOD->persistent) {
+						spaceRoots.Set(moved.node.get(), 0);
+					}
+				}
+			}
+			for (const auto& beside : besideRooms) {
+				if (auto* space = KeptSpace(beside.cell); space && roomsBySlot[beside.slot] == beside.state.get()) {
+					addSpace(beside.slot, *space);
+				}
+			}
+			// People walking through a doorway belong to the space they are seen in (FinishMarkPass).
+			for (int slot = 0; slot < static_cast<int>(roomsBySlot.size()); ++slot) {
+				if (const auto* room = roomsBySlot[slot]) {
+					std::vector<RE::NiAVObject*> withWorld, withRoom;
+					Portal::NpcTravel::MergedOverrides(room->door, withWorld, withRoom);
+					for (auto* object : withWorld) {
+						spaceRoots.Set(object, kSpaceWorld);
+					}
+					for (auto* object : withRoom) {
+						spaceRoots.Set(object, static_cast<std::int8_t>(slot));
+					}
+				}
+			}
+		}
+
+		// What the listing says (MarkPass, playerShapes).
+		std::int8_t ListedSpaceOf(const RE::BSGeometry* a_shape)
+		{
+			for (int slot = 0; slot < static_cast<int>(roomsBySlot.size()); ++slot) {
+				if (roomsBySlot[slot] && roomsBySlot[slot]->shapes.contains(a_shape)) {
+					return static_cast<std::int8_t>(slot);
+				}
+			}
+			return playerShapes.contains(a_shape) ? kSpacePlayer : kSpaceWorld;
+		}
+
+		// Main thread only.
+		std::int8_t LiveSpaceOf(const RE::BSGeometry* a_shape)
+		{
+			if (!spaceRootsSet) {
+				SetSpaceRoots();
+			}
+			if (const auto* known = spaceKnown.Find(a_shape)) {
+				return *known;
+			}
+			std::array<const RE::NiAVObject*, 48> walked;
+			std::size_t                           count = 0;
+			std::int8_t                           space = kSpaceWorld;
+			for (const RE::NiAVObject* node = a_shape; node; node = node->parent) {
+				if (const auto* root = spaceRoots.Find(node)) {
+					space = *root;
+					break;
+				}
+				if (const auto* known = spaceKnown.Find(node)) {
+					space = *known;
+					break;
+				}
+				if (count < walked.size()) {
+					walked[count++] = node;
+				}
+			}
+			for (std::size_t i = 0; i < count; ++i) {
+				spaceKnown.Set(walked[i], space);
+			}
+			if (doorwayAudit) {
+				if (const auto listed = ListedSpaceOf(a_shape); listed != space) {
+					NoteSpaceMismatch(a_shape, listed, space);
+				}
+			}
+			return space;
+		}
+
+		bool UseLiveSpace()
+		{
+			return liveShapeSpace && ::GetCurrentThreadId() == renderThread;
+		}
+
+		// Diagnostics ([Debug] bDoorwayAudit), every two seconds while a room is merged: whatever
+		// would leave part of a merged room undrawn or drawn as the wrong space, whatever the camera.
+		// - A shape whose bound isn't where the shape is (bound kept from before the move).
+		// - A node whose bound doesn't hold a child's: culled with the node, the child is never looked at.
+		// - A multibound box (room bounds, house blocks) away from what it holds: the box is what
+		//   the cull tests, so its contents show only when the camera happens to see the box.
+		// - Skinned shapes hidden for stray bones (HasStrayBones).
+		// And the listing's wrong answers since the last report (LiveSpaceOf).
+		void AuditMergedRooms(float a_delta)
+		{
+			static float timer = 0.0f;
+			static int   clean = 0;
+			if (!doorwayAudit || (timer -= a_delta) > 0.0f) {
+				return;
+			}
+			timer = 2.0f;
+			if (std::ranges::none_of(roomsBySlot, [](const MergedRoom* a_room) { return a_room != nullptr; })) {
+				return;
+			}
+			const auto started = std::chrono::steady_clock::now();
+			std::uint32_t objects = 0, staleShapes = 0, missedChildren = 0, boxesAway = 0, strays = 0;
+			std::vector<std::string> samples;
+			const auto sample = [&](std::string a_line) {
+				if (samples.size() < 12) {
+					samples.push_back(std::move(a_line));
+				}
+			};
+			const auto audit = [&](RE::NiAVObject* a_root) {
+				RE::BSVisit::TraverseScenegraphObjects(a_root, [&](RE::NiAVObject* a_object) {
+					++objects;
+					if (a_object->GetAppCulled()) {
+						return RE::BSVisit::BSVisitControl::kContinue;
+					}
+					const auto& bound = a_object->worldBound;
+					if (auto* shape = a_object->AsTriShape(); shape && !shape->GetGeometryRuntimeData().skinInstance && bound.radius > 0.0f) {
+						const auto expected = shape->world * shape->GetModelData().modelBound.center;
+						if (const float off = bound.center.GetDistance(expected); off > 50.0f + 0.1f * bound.radius) {
+							++staleShapes;
+							sample(std::format("shape '{}' of {}: bound {:.0f} from the shape", shape->name.c_str(), ObjectOwner(shape), off));
+						}
+					}
+					if (auto* node = a_object->AsNode(); node && bound.radius > 0.0f) {
+						for (auto& child : node->GetChildren()) {
+							if (!child || child->GetAppCulled() || child->worldBound.radius <= 0.0f) {
+								continue;
+							}
+							const float out = child->worldBound.center.GetDistance(bound.center) + child->worldBound.radius - bound.radius;
+							if (out > 50.0f + 0.01f * bound.radius) {
+								++missedChildren;
+								sample(std::format("node '{}' of {}: '{}' sticks out of its bound by {:.0f}{}", node->name.c_str(), ObjectOwner(node), child->name.c_str(), out,
+									node->GetFlags().any(RE::NiAVObject::Flag::kFixedBound) ? " (fixed bound)" : ""));
+							}
+						}
+					}
+					if (auto* multi = a_object->AsMultiBoundNode(); multi && bound.radius > 0.0f) {
+						auto* data = multi->GetRuntimeData().multiBound.get();
+						auto* box = data ? data->data.get() : nullptr;
+						const auto type = box ? box->GetType() : 0;
+						if (type == 1 || type == 2) {
+							const auto* aabb = static_cast<RE::BSMultiBoundAABB*>(box);
+							if (const float away = aabb->center.GetDistance(bound.center) - aabb->size.Length() - bound.radius; away > 200.0f) {
+								++boxesAway;
+								sample(std::format("box of '{}' of {}: {:.0f} away from what it holds", multi->name.c_str(), ObjectOwner(multi), away));
+							}
+						}
+					}
+					return RE::BSVisit::BSVisitControl::kContinue;
+				});
+			};
+			for (int slot = 0; slot < static_cast<int>(roomsBySlot.size()); ++slot) {
+				const auto* room = roomsBySlot[slot];
+				if (!room) {
+					continue;
+				}
+				strays += static_cast<std::uint32_t>(room->strays.size());
+				for (const auto& stray : room->strays) {
+					sample(std::format("room {}: '{}' of {} hidden for stray bones", slot, stray->name.c_str(), ObjectOwner(stray.get())));
+				}
+				const Portal::RemoteCell* space = slot == 0 && remote.merged && room == primaryRoom.get() ? &remote : nullptr;
+				if (!space) {
+					const auto beside = std::ranges::find_if(besideRooms, [&](const BesideRoom& a_beside) { return a_beside.state.get() == room; });
+					space = beside != besideRooms.end() ? KeptSpace(beside->cell) : nullptr;
+				}
+				if (!space) {
+					continue;
+				}
+				for (auto* cell : space->Cells()) {
+					auto* loaded = cell->GetRuntimeData().loadedData;
+					if (auto* cell3D = loaded ? loaded->cell3D.get() : nullptr) {
+						audit(cell3D);
+					}
+				}
+				if (slot == 0 && MergedOutdoors() && mergedLOD) {
+					audit(mergedLOD->root.get());
+				}
+			}
+			const auto& wrong = spaceMismatches;
+			const bool  any = staleShapes || missedChildren || boxesAway || strays || !wrong.shapes.empty();
+			if (any || ++clean >= 5) {
+				clean = 0;
+				logger::info("audit: merged rooms, {} objects in {:.1f} ms: {} stale shape bound(s), {} child(ren) outside their node's bound, {} multibound box(es) away, {} hidden for stray bones; "
+							 "listing wrong for {} shape(s) ({} listed in a room but not in it, {} in a room but not listed, {} player) [{}]",
+					objects, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), staleShapes, missedChildren, boxesAway, strays,
+					wrong.shapes.size(), wrong.kinds[0], wrong.kinds[1], wrong.kinds[2], liveShapeSpace ? "live lookup in use" : "listing in use");
+				for (const auto& line : samples) {
+					logger::info("audit:   {}", line);
+				}
+				for (const auto& line : wrong.samples) {
+					logger::info("audit:   listing: {}", line);
+				}
+			}
+			spaceMismatches = {};
+		}
 
 		// Skinned shapes whose bones are driven by something that doesn't know about the merge (SMP
 		// hair and cloth physics keep simulating where the cell used to be) are stretched from the
@@ -5307,9 +5659,17 @@ namespace Portal::Manager
 
 	int MergedRoomOf(const RE::BSGeometry* a_shape)
 	{
-		for (int slot = 0; slot < static_cast<int>(roomsBySlot.size()); ++slot) {
-			if (roomsBySlot[slot] && roomsBySlot[slot]->shapes.contains(a_shape)) {
-				return slot;
+		if (UseLiveSpace()) {
+			if (std::ranges::any_of(roomsBySlot, [](const MergedRoom* a_room) { return a_room != nullptr; })) {
+				if (const auto space = LiveSpaceOf(a_shape); space >= 0) {
+					return space;
+				}
+			}
+		} else {
+			for (int slot = 0; slot < static_cast<int>(roomsBySlot.size()); ++slot) {
+				if (roomsBySlot[slot] && roomsBySlot[slot]->shapes.contains(a_shape)) {
+					return slot;
+				}
 			}
 		}
 		// Water hangs under the water system, not in its cell's 3D, and only the space the player
@@ -5338,6 +5698,7 @@ namespace Portal::Manager
 
 	void BeforePlayerView()
 	{
+		ForgetSpaces();  // the update may have hung people and rooms elsewhere since the shadow passes
 		for (auto& beside : besideRooms) {
 			auto* space = KeptSpace(beside.cell);
 			if (!space) {
@@ -5361,7 +5722,7 @@ namespace Portal::Manager
 
 	bool IsPlayerShape(const RE::BSGeometry* a_shape)
 	{
-		return playerShapes.contains(a_shape);
+		return UseLiveSpace() ? LiveSpaceOf(a_shape) == kSpacePlayer : playerShapes.contains(a_shape);
 	}
 
 	RemoteCell* SpaceBehind(RE::FormID a_sourceDoor)
@@ -5375,7 +5736,7 @@ namespace Portal::Manager
 
 	bool IsUnmaskedShape(const RE::BSGeometry* a_shape)
 	{
-		return playerShapes.contains(a_shape) || ItemTravel::IsUnmaskedShape(a_shape) || std::ranges::contains(openDoorShapes, a_shape) ||
+		return IsPlayerShape(a_shape) || ItemTravel::IsUnmaskedShape(a_shape) || std::ranges::contains(openDoorShapes, a_shape) ||
 		       std::ranges::any_of(roomsBySlot, [&](const MergedRoom* a_room) { return a_room && std::ranges::contains(a_room->doorShapes, a_shape); });
 	}
 
