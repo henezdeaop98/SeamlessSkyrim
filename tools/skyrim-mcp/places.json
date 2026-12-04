@@ -416,5 +416,16 @@
       113229.9921875,
       -7743.64892578125
     ]
+  },
+  "sleeping-giant-look-out": {
+    "cell": "RiverwoodSleepingGiantInn",
+    "interior": true,
+    "pos": [
+      -256.13623046875,
+      -336.1240234375,
+      0.34956374764442444
+    ],
+    "headingDeg": 184.79986572265625,
+    "note": "just inside the Sleeping Giant's front door, looking out at Riverwood (street drawn by the portal pass with bMerge=0)"
   }
 }

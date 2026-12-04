@@ -609,6 +609,14 @@ the end. These were expensive to find. Add new ones in the same change that need
   `DIRTY_RASTER_CULL_MODE` (0x20) makes the state apply pick rasterizer states with the scissor on;
   the rectangle is whatever `RSSetScissorRects` last set on the immediate context (nothing in
   `SubmitAccumulator` sets one).
+- **A node's bound is only what the scene update made it.** `NiNode::UpdateWorldBound` does nothing:
+  the update merges children's bounds into a parent as it walks down, so a node made and hung by
+  hand (`NiNode::Create`) keeps radius 0 at the origin, and a cull tests that bound first and drops
+  all below it. The engine's cell nodes carry `kAlwaysDraw | kFixedBound` (flags 0x2800): a cull
+  walks into them without a test. The persistent references the portal scene adopted hung under such
+  a bare node: out of the Sleeping Giant's door, Riverwood's road ramp, rocks and the inn's porch were
+  never drawn, and the bare land under them showed black. The bridge's `ref_chain` lists the
+  nodes above a reference with their flags and bounds.
 - **A culling camera narrows what is drawn, not where:** a shape the doorway-narrowed cull keeps is
   shaded across the whole target. At Solitude's gate the portal pass shaded 24 times the doorway's
   pixels (2.4 of its 3.5 ms GPU) until scissored to the doorway.

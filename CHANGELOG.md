@@ -2,6 +2,8 @@
 
 ## Latest
 
+- The street seen from inside has its road, rocks and porches, instead of black ground under
+  floating stones (the Sleeping Giant Inn).
 - Without Community Shaders, a room seen through its doorway has the shadows of its fire and
   candles (the Sleeping Giant Inn; not on SE 1.5.97).
 - Without Community Shaders, rugs and pelts inside a building no longer go missing from its

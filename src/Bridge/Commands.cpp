@@ -452,8 +452,10 @@ namespace
 
 	// What of the outdoors still exists while the player is in an interior: the question deciding
 	// whether the renderer can keep drawing the outdoors as the world there (docs/APPROACHES.md, 9).
-	json OutdoorsProbe(const json&)
+	json OutdoorsProbe(const json& a_args)
 	{
+		// The street's references this far from the door are checked (remoteNotDrawn).
+		const float reach = a_args.value("reach", 1500.0f);
 		json  result;
 		auto* tes = RE::TES::GetSingleton();
 		if (tes) {
@@ -614,7 +616,7 @@ namespace
 				const auto center = linked->GetPosition();
 				json       missing = json::array();
 				const auto Check = [&](RE::TESObjectREFR* a_ref) {
-					if (!a_ref || a_ref->IsDisabled() || a_ref->GetPosition().GetDistance(center) > 1500.0f || missing.size() >= 60) {
+					if (!a_ref || a_ref->IsDisabled() || a_ref->GetPosition().GetDistance(center) > reach || missing.size() >= 150) {
 						return RE::BSContainer::ForEachResult::kContinue;
 					}
 					auto*       object = a_ref->Get3D();
@@ -633,7 +635,8 @@ namespace
 							}
 							top = up;
 						}
-						if (why.empty() && top != RE::Main::WorldRootNode()) {
+						// The portal pass draws the street from the portal light scene.
+						if (why.empty() && top != RE::Main::WorldRootNode() && !Portal::LightScene::IsOurs(top)) {
 							why = std::format("not in the scene graph (top '{}')", top->name.c_str());
 						}
 						if (auto* fade = object->AsFadeNode(); why.empty() && fade && fade->GetRuntimeData().currentFade < 0.99f) {
@@ -645,7 +648,9 @@ namespace
 						}
 					}
 					if (!why.empty()) {
-						missing.push_back(std::format("{:08X} {:08X} '{}': {}", a_ref->GetFormID(), base ? base->GetFormID() : 0, base ? base->GetFormEditorID() : "", why));
+						auto* model = base ? base->As<RE::TESModel>() : nullptr;
+						missing.push_back(std::format("{:08X} {:08X} '{}' {:.0f} away: {}", a_ref->GetFormID(), base ? base->GetFormID() : 0, model ? model->GetModel() : "",
+							a_ref->GetPosition().GetDistance(center), why));
 					}
 					return RE::BSContainer::ForEachResult::kContinue;
 				};
@@ -1052,6 +1057,27 @@ namespace Bridge
 			// Waits for the next Present; running it on the main thread would deadlock the frame.
 			{ "screenshot", { Screenshot, false } },
 			{ "renderdoc_capture", { RenderDocCapture } },
+			// Diagnostics: each node from a reference's 3D up to its scene's root, with its type,
+			// flags and world bound; a multibound node's shape too. Why a cull drops a shape.
+			{ "ref_chain", { [](const json& a) {
+				 auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(std::stoul(a.at("id").get<std::string>(), nullptr, 16));
+				 json  chain = json::array();
+				 for (RE::NiAVObject* up = ref->Get3D(); up; up = up->parent) {
+					 const auto& b = up->worldBound;
+					 std::string line = std::format("{} '{}' flags {:X} bound ({:.0f} {:.0f} {:.0f}) r {:.0f}", up->GetRTTI() ? up->GetRTTI()->name : "?", up->name.c_str(),
+						 up->GetFlags().underlying(), b.center.x, b.center.y, b.center.z, b.radius);
+					 if (auto* multi = netimmerse_cast<RE::BSMultiBoundNode*>(up); multi && multi->GetRuntimeData().multiBound && multi->GetRuntimeData().multiBound->data) {
+						 auto* data = multi->GetRuntimeData().multiBound->data.get();
+						 line += std::format(" | multibound {}", data->GetRTTI() ? data->GetRTTI()->name : "?");
+						 if (auto* aabb = netimmerse_cast<RE::BSMultiBoundAABB*>(data)) {
+							 line += std::format(" center ({:.0f} {:.0f} {:.0f}) half ({:.0f} {:.0f} {:.0f})", aabb->center.x, aabb->center.y, aabb->center.z, aabb->size.x, aabb->size.y,
+								 aabb->size.z);
+						 }
+					 }
+					 chain.push_back(line);
+				 }
+				 return json{ { "chain", chain } };
+			 } } },
 			{ "dump_world", { DumpWorld } },
 			{ "outdoors_probe", { OutdoorsProbe } },
 			{ "actors_3d", { Actors3D } },

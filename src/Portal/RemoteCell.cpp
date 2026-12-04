@@ -429,6 +429,19 @@ namespace Portal
 		return found;
 	}
 
+	namespace
+	{
+		// A node holding persistent references under the portal root has no bound of its own: no
+		// scene update merges its children's into it, and the doorway's cull tested its empty bound
+		// and dropped all of it (Riverwood's road and rocks out of the Sleeping Giant's door, the
+		// bare land seen black instead). Drawn whole, as the engine's own cell nodes are; each
+		// reference's own node still culls on its bound.
+		void KeepDrawnWhole(RE::NiAVObject* a_node)
+		{
+			a_node->GetFlags().set(RE::NiAVObject::Flag::kAlwaysDraw, RE::NiAVObject::Flag::kFixedBound);
+		}
+	}
+
 	int RemoteCell::AdoptPersistent(RE::TESObjectCELL* a_cell, const PersistentByCell& a_persistent)
 	{
 		// Outdoors, persistent references (a house, its porch: Riverwood's Trader) belong to the
@@ -480,6 +493,7 @@ namespace Portal
 				object->parent->DetachChild(object);
 				if (!outerPersistent) {
 					outerPersistent.reset(RE::NiNode::Create(0));
+					KeepDrawnWhole(outerPersistent.get());
 					root->AttachChild(outerPersistent.get(), true);
 					borrowedPersistent.emplace_back(outerPersistent);
 					++hung;
@@ -495,6 +509,9 @@ namespace Portal
 				}
 			}
 			if (top != root && top->AsNode() != RE::Main::WorldRootNode()) {
+				if (top != object) {
+					KeepDrawnWhole(top);
+				}
 				root->AttachChild(top, true);
 				borrowedPersistent.emplace_back(top);
 				++hung;
