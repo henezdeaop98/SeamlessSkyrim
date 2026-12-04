@@ -731,6 +731,10 @@ the end. These were expensive to find. Add new ones in the same change that need
   (ID 105643). Its raw inputs are at ID 414646 (0x48 bytes), the tint at IDs 390997-390999, the
   fresnel at ID 391000.
 - **Sun light and fog:** every `ShadowSceneNode` has its own sun light and fog property.
+- **The lighting shader's sun colour** is the light's diffuse x its fade x the current image space's
+  HDR sunlight scale (`BSLightingShader::SetupGeometry`, ID 107300 + 0x595: `ImageSpaceManager`
+  + 0xE0, `data.baseData.hdr.sunlightScale`). Indoors that is the room's image space, near 0 under
+  Helios: another space's sun drawn from indoors needs the outdoors' scale put there for its draw.
 - **No lasting eye adaptation.** The tone map multiplies by `avg.y / avg.x` (ISHDR blend), two
   copies of the frame's average luminance adapted at different speeds: once settled the exposure
   is 1. Interiors and the street are each authored to look right as drawn, so a room seen from a

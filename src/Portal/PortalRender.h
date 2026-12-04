@@ -24,6 +24,10 @@ namespace Portal::Render
 	// Diagnostics: the outdoors' light as the last snapshot holds it and as worked out from the weather.
 	json OutdoorLightingProbe();
 
+	// The weather outdoors, also while the player is inside, where the sky's can be a mod's indoor
+	// copy of it (TrackOutdoorWeather). Null before the first frame drawn.
+	[[nodiscard]] RE::TESWeather* OutdoorWeather();
+
 	// Diagnostics: scale the portal's ambient / directional light, bypass the Community Shaders hook.
 	json SetLightDebug(const json& a_settings);
 

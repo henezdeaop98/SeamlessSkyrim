@@ -1953,10 +1953,11 @@ namespace
 	// The outdoors' image space before the player has been outdoors in this session (loaded indoors):
 	// the current weather's for this part of the day. Without it the first walk outdoors had no blend
 	// at all, and the street came in at twice the room's brightness at once.
+	// The weather outdoors: indoors the sky's can be a mod's indoor copy (Helios), with a room's.
 	const RE::ImageSpaceBaseData* WeatherImageSpace()
 	{
 		auto* sky = RE::Sky::GetSingleton();
-		auto* weather = sky ? (sky->currentWeather ? sky->currentWeather : sky->defaultWeather) : nullptr;
+		auto* weather = Portal::Render::OutdoorWeather() ? Portal::Render::OutdoorWeather() : sky ? (sky->currentWeather ? sky->currentWeather : sky->defaultWeather) : nullptr;
 		if (!weather) {
 			return nullptr;
 		}
@@ -1974,7 +1975,7 @@ namespace
 		// weather's.
 		constexpr float kHoldsForHours = 0.5f;
 		const bool      indoors = RE::PlayerCharacter::GetSingleton()->GetParentCell()->IsInteriorCell();
-		const bool      holds = toneOutdoorsWeather && toneOutdoorsWeather == RE::Sky::GetSingleton()->currentWeather &&
+		const bool      holds = toneOutdoorsWeather && toneOutdoorsWeather == Portal::Render::OutdoorWeather() &&
 		                        (!indoors || std::abs(RE::Calendar::GetSingleton()->GetHoursPassed() - toneOutdoorsHour) < kHoldsForHours);
 		return holds ? &toneOutdoors : WeatherImageSpace();
 	}
@@ -3363,6 +3364,12 @@ namespace Portal::Manager
 		standInScanCell = nullptr;
 		standInScanMerged = nullptr;
 		Portal::DoorUse::Clear();
+	}
+
+	float OutdoorSunlightScale()
+	{
+		const auto* outdoors = OutdoorImageSpace();
+		return outdoors ? outdoors->hdr.sunlightScale : 1.0f;
 	}
 
 	void Update(float a_delta)

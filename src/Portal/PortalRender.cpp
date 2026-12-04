@@ -1057,19 +1057,36 @@ namespace
 
 	// The portal scene's sun and the directional ambient for the remote space; outdoors also the
 	// background colour.
+	std::optional<float> savedSunlightScale;  // ApplyRemoteLighting's, until EndSunlightScale
+
+	void EndSunlightScale()
+	{
+		if (savedSunlightScale) {
+			RE::ImageSpaceManager::GetSingleton()->GetRuntimeData().data.baseData.hdr.sunlightScale = *std::exchange(savedSunlightScale, std::nullopt);
+		}
+	}
+
 	std::optional<SkyColors> ApplyRemoteLighting(RE::ShadowSceneNode* a_scene, RE::TESObjectCELL* a_cell)
 	{
 		std::optional<AmbientState> ambient;
 		std::optional<SkyColors>    background;
 		auto*                       sun = a_scene->GetRuntimeData().sunLight;
 		auto*                       light = sun ? sun->light.get() : nullptr;
+		// The lighting shader's sun is the light's colour times the current image space's HDR sunlight
+		// scale (BSLightingShader::SetupGeometry, ID 107300 + 0x595: ImageSpaceManager + 0xE0).
+		// Indoors that is the room's: near 0 under Helios, and the street through the Sleeping Giant's
+		// door got no sun at all, grey in the shade at noon. The outdoors' while the street is drawn
+		// (EndSunlightScale puts it back).
+		if (!a_cell->IsInteriorCell()) {
+			auto& scale = RE::ImageSpaceManager::GetSingleton()->GetRuntimeData().data.baseData.hdr.sunlightScale;
+			savedSunlightScale = scale;
+			scale = Portal::Manager::OutdoorSunlightScale();
+		}
 		if (a_cell->IsInteriorCell()) {
 			ApplyCellDirectional(a_scene, a_cell);
 			ambient = CellAmbient(a_cell);
 		} else if (const auto* recent = RecentOutdoors(a_cell)) {
 			if (light) {
-				// Without the image space's HDR sunlight scale (2.5 outdoors) the world's sun gets: with
-				// it, and no shadows on the street, the view out of a dark room was far too bright.
 				light->GetLightRuntimeData().diffuse = recent->sun * lightDebug.sunScale;
 				light->GetLightRuntimeData().fade = recent->sunFade;
 				// As the merged street has it (MergedLighting): Sky Sync's direction moves with the
@@ -2384,6 +2401,7 @@ namespace
 		*depthMode = savedDepthMode;
 		*dirtyStates |= 0x4;
 		RestoreAmbient(mainAmbient);
+		EndSunlightScale();
 		ResetAccumulator(portalAccumulator.get());
 		ResetAccumulator(portalDepthAccumulator.get());
 		linked3D->SetAppCulled(wasCulled);
@@ -3649,6 +3667,11 @@ namespace Portal::Render
 			out[9 + row * 4] = cellAmbient.translate[row];
 		}
 		return out;
+	}
+
+	RE::TESWeather* OutdoorWeather()
+	{
+		return outdoorWeather.current;
 	}
 
 	json OutdoorLightingProbe()

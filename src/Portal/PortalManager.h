@@ -125,6 +125,9 @@ namespace Portal::Manager
 	[[nodiscard]] bool Merged();
 	// Main thread: the street is merged into the interior the player is in.
 	[[nodiscard]] bool StreetMerged();
+	// The outdoor image space's HDR sunlight scale (the engine multiplies the sun by the current
+	// image space's: indoors the room's).
+	[[nodiscard]] float OutdoorSunlightScale();
 	// Main thread, while StreetMerged: the street's coordinates to the interior's, as it is drawn.
 	[[nodiscard]] const RE::NiTransform& StreetPlacement();
 	// Render: how bright a room's own lights and ambient are drawn right now, merged behind a_door

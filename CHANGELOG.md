@@ -2,6 +2,8 @@
 
 ## Latest
 
+- The street seen from inside is sunlit as it is outside, instead of grey in the shade (with an
+  interior lighting mod such as Helios).
 - With an interior weather mod (Helios), the street seen from inside keeps the outdoor weather's
   light instead of the room's.
 - The street seen from inside has its road, rocks and porches, instead of black ground under
