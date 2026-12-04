@@ -415,6 +415,7 @@ namespace
 		bool  roomShadows = true;     // the shadows of an interior's own lights in its portal pass
 		bool  doorwayTone = true;     // the street seen from inside tone mapped with the outdoors' image space
 		bool  streetParticles = true;  // the game's shared particle systems the street feeds, in its portal pass
+		bool  streetLOD = true;        // the distant land, objects and trees behind the street seen from inside
 		bool  tintDoorway = false;    // the doorway's picture tinted red: tells which flashes are in it
 		// Switches for finding a whole-screen flash (the in-game menu): each leaves one part out.
 		bool  skipPortalPass = false;   // no portal pass, nothing in the doorway
@@ -2321,6 +2322,19 @@ namespace
 			{
 				const Perf::Scope scope("portal cull");
 				RE::BSCullingProcess::Process(context);
+				// The street's distant land, objects and trees: placed for the street's view in its own
+				// coordinates while it is shown (StreetLOD), but hidden indoors (only app-culled, ENGINE.md).
+				// Without them the mountains behind Riverwood stopped at the street's last loaded cell.
+				if (lightDebug.streetLOD && !a_portal.cell->IsInteriorCell() && RE::PlayerCharacter::GetSingleton()->GetParentCell()->IsInteriorCell()) {
+					for (auto* node : { RE::BGSTerrainManager::GetLODLandRoot().get(), RE::BGSTerrainManager::GetLODObjectRoot().get(), RE::BGSTerrainManager::GetTreeNode().get() }) {
+						const bool hidden = node->GetAppCulled();
+						node->SetAppCulled(false);
+						context.scene.reset(node);
+						RE::BSCullingProcess::Process(context);
+						node->SetAppCulled(hidden);
+					}
+					context.scene.reset(root);
+				}
 				if (lightDebug.streetParticles && !a_portal.cell->IsInteriorCell() && RE::PlayerCharacter::GetSingleton()->GetParentCell()->IsInteriorCell()) {
 					for (const auto& system : StreetParticleSystems(root)) {
 						context.scene.reset(system.get());
@@ -4029,6 +4043,7 @@ namespace Portal::Render
 		lightDebug.roomShadows = a_settings.value("roomShadows", lightDebug.roomShadows);
 		lightDebug.doorwayTone = a_settings.value("doorwayTone", lightDebug.doorwayTone);
 		lightDebug.streetParticles = a_settings.value("streetParticles", lightDebug.streetParticles);
+		lightDebug.streetLOD = a_settings.value("streetLOD", lightDebug.streetLOD);
 		if (a_settings.contains("saveRoomMask")) {
 			roomMaskFile = std::filesystem::path(a_settings["saveRoomMask"].get<std::string>()).wstring();
 		}

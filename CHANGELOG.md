@@ -2,6 +2,7 @@
 
 ## Latest
 
+- The street seen from inside has its distant mountains and land behind it.
 - The street seen from inside has its drifting mist, motes and chimney smoke (still fainter than
   outside).
 - The street seen from inside has the outdoors' colour and brightness grading instead of the

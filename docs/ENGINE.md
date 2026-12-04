@@ -906,7 +906,9 @@ the end. These were expensive to find. Add new ones in the same change that need
 ## The outdoors seen from indoors
 
 - **Distant LOD survives indoors:** Tamriel's terrain manager stays active with its LOD loaded.
-  Its land, object and tree nodes are only culled (`SetAppCulled`).
+  Its land, object and tree nodes are only culled (`SetAppCulled`). A second view culls them with those flags
+  cleared for its cull (`GetLODLandRoot`, `GetLODObjectRoot`, `GetTreeNode`): the shapes are drawn
+  at the submit, the flag only matters to the cull.
 - **The sky stays in the world scene**, but drawn only in an interior that shows the sky: there
   `Sky::mode` is 2 (dome only; the Bannered Mare), elsewhere 1 (interior, the sky's nodes culled;
   Understone Keep in the base game). `Sky::SetMode` (ID 26222, SE 25679; `(Sky*, mode)`) sets the
