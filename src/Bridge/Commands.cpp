@@ -568,6 +568,17 @@ namespace
 				{ "staticDataLoaded", a_manager->staticDataLoaded }, { "rootNode", a_manager->rootNode != nullptr },
 				{ "cull", { a_manager->cachedCullState.cullRoot, a_manager->cachedCullState.cullLand, a_manager->cachedCullState.cullTrees, a_manager->cachedCullState.cullObjects } } };
 		};
+		// The grass the grass manager made (BGSGrassManager, ID 400452): its node, where it hangs and
+		// how many shapes it holds.
+		if (auto* grass = RE::BGSGrassManager::GetSingleton()) {
+			auto* node = grass->grassNode.get();
+			std::string above;
+			for (auto* up = node ? node->parent : nullptr; up; up = up->parent) {
+				above += std::format(" < {} '{}'", up->GetRTTI() ? up->GetRTTI()->name : "?", up->name.c_str());
+			}
+			result["grass"] = { { "enabled", grass->enableGrass }, { "shapes", grass->grassShapes.size() }, { "range", grass->totalGrassRange },
+				{ "node", NodeJson(node) }, { "above", above } };
+		}
 		result["terrain"] = { { "active", TerrainJson(RE::BGSTerrainManager::GetActiveManager()) },
 			{ "lodRoot", NodeJson(RE::BGSTerrainManager::GetLODRoot().get()) }, { "lodLandRoot", NodeJson(RE::BGSTerrainManager::GetLODLandRoot().get()) },
 			{ "lodObjectRoot", NodeJson(RE::BGSTerrainManager::GetLODObjectRoot().get()) }, { "water", NodeJson(RE::BGSTerrainManager::GetWaterNode().get()) },
@@ -1447,6 +1458,79 @@ namespace Bridge
 				 search(RE::Main::WorldRootNode(), "world");
 				 search(Portal::LightScene::Get(), "portal");
 				 return json{ { "found", found } };
+			 } } },
+			// What draws and moves a node whose name contains {name} (first 10, world scene and portal
+			// scene): its shapes' shader properties, the controllers on it and below, and whether its
+			// reference is in its cell's animated list (LOADED_CELL_DATA +0x40), which the engine and
+			// AnimateReferences run each frame.
+			{ "node_info", { [](const json& a) {
+				 const auto needle = a.at("name").get<std::string>();
+				 json       found = json::array();
+				 const auto rtti = [](const RE::NiObject* a_object) { return a_object && a_object->GetRTTI() ? a_object->GetRTTI()->name : "?"; };
+				 const auto search = [&](RE::NiAVObject* a_root, const char* a_where) {
+					 RE::BSVisit::TraverseScenegraphObjects(a_root, [&](RE::NiAVObject* a_object) {
+						 if (found.size() >= 10 || std::string_view(a_object->name.c_str()).find(needle) == std::string_view::npos) {
+							 return RE::BSVisit::BSVisitControl::kContinue;
+						 }
+						 RE::TESObjectREFR* ref = nullptr;
+						 for (auto* node = a_object; node && !ref; node = node->parent) {
+							 ref = node->GetUserData();
+						 }
+						 bool animated = false;
+						 auto* cell = ref ? ref->GetParentCell() : nullptr;
+						 if (auto* loaded = cell ? cell->GetRuntimeData().loadedData : nullptr) {
+							 for (const auto& handle : loaded->unk040) {
+								 animated |= handle.get().get() == ref;
+							 }
+						 }
+						 json shapes = json::array();
+						 json controllers = json::array();
+						 RE::BSVisit::TraverseScenegraphObjects(a_object, [&](RE::NiAVObject* a_below) {
+							 for (auto* controller = a_below->GetControllers(); controller; controller = controller->next.get()) {
+								 controllers.push_back(std::format("{} on '{}'", rtti(controller), a_below->name.c_str()));
+							 }
+							 if (auto* geometry = a_below->AsGeometry()) {
+								 auto* property = geometry->GetGeometryRuntimeData().shaderProperty.get();
+								 std::string propertyControllers;
+								 for (auto* controller = property ? property->GetControllers() : nullptr; controller; controller = controller->next.get()) {
+									 propertyControllers += std::string(" ") + rtti(controller);
+								 }
+								 shapes.push_back(std::format("'{}' {}{}", a_below->name.c_str(), rtti(property), propertyControllers));
+							 }
+							 return RE::BSVisit::BSVisitControl::kContinue;
+						 });
+						 found.push_back({ { "node", std::format("{} '{}' {}", rtti(a_object), a_object->name.c_str(), a_where) },
+							 { "ref", ref ? std::format("{:08X} {}", ref->GetFormID(), cell ? Probe::DescribeCell(cell) : "") : "" }, { "animatedList", animated },
+							 { "shapes", shapes }, { "controllers", controllers } });
+						 return RE::BSVisit::BSVisitControl::kContinue;
+					 });
+				 };
+				 search(RE::Main::WorldRootNode(), "world");
+				 search(Portal::LightScene::Get(), "portal");
+				 return json{ { "found", found } };
+			 } } },
+			// Test: the grass manager makes grass for the street's cells (Manager::RemoteCells, the
+			// exterior ones) while the player is indoors, where the engine has switched grass off.
+			{ "grass_add", { [](const json& a) {
+				 auto*         grass = RE::BGSGrassManager::GetSingleton();
+				 const bool    wasEnabled = grass->enableGrass;
+				 const auto    before = grass->grassShapes.size();
+				 volatile bool cancel = false;
+				 json          cells = json::array();
+				 if (a.value("enable", true)) {
+					 grass->enableGrass = true;
+				 }
+				 for (auto* cell : Portal::Manager::RemoteCells()) {
+					 if (!cell->IsInteriorCell()) {
+						 const auto shapes = grass->grassShapes.size();
+						 grass->AddCellGrass(cell, &cancel);
+						 cells.push_back(std::format("{} +{}", Probe::DescribeCell(cell), grass->grassShapes.size() - shapes));
+					 }
+				 }
+				 if (!a.value("keepEnabled", false)) {
+					 grass->enableGrass = wasEnabled;
+				 }
+				 return json{ { "wasEnabled", wasEnabled }, { "before", before }, { "after", grass->grassShapes.size() }, { "cells", cells }, { "node", NodeJson(grass->grassNode.get()) } };
 			 } } },
 			// The game's shared particle systems (BSMasterParticleSystem: chimney smoke, street mist,
 			// candle flames): where each hangs, its emitters near the player and far (another space's,

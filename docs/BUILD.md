@@ -7,7 +7,7 @@ facts are in ENGINE.md.
 
 | What | Where |
 |---|---|
-| Game | `E:\SteamLibrary\steamapps\common\Skyrim Special Edition` |
+| Game | `F:\SteamLibrary\steamapps\common\Skyrim Special Edition` (AE 1.6.1170 on 2026-12-04) |
 | Plugin log | `Documents\My Games\Skyrim Special Edition\SKSE\SeamlessSkyrim.log` |
 | Community Shaders log | same folder, `CommunityShaders.log` (shader compile errors land here) |
 | Crash logs | same folder, `Crashlogs\*.log` (trainwreck); `re_lookup` turns a `SkyrimSE.exe+offset` into an ID. On AE 1.7.104 a crash (a null pointer in Community Shaders 2.0, 2026-11-26) left none: the game just vanished; bisect with logging, flushed (`spdlog::default_logger()->flush()`) |
@@ -506,6 +506,7 @@ Visual Studio's `VC/Tools/MSVC/*/bin/Hostx64/x64`).
 - The 1.5.97 exe on disk is encrypted (Steam's DRM); its code is read from the running game:
   `python tools/se-port/dump.py <pid> build/se-port/SkyrimSE-1.5.97-mem.exe` once at the main
   menu (game started with `skse64_loader.exe`). The image keeps SKSE's few patches.
+- The AE exe on disk is encrypted too. To read AE code without the MCP server: bridge `re_export_ids {path}` writes the running game's ID table, `tools/se-port/dump.py <pid> <out.exe>` dumps the image (based at the process's base, not 0x140000000), and `dumpbin -disasm:nobytes -range:<base+rva>,<end> <out.exe>` disassembles it (from Git Bash with `MSYS2_ARG_CONV_EXCL='*'`, or the dash options become paths).
 - `tools/se-port/addrlib.py <version-1-5-97-0.bin> build/se-port/se-ids.csv` decodes the SE
   Address Library (format 1; AE's `versionlib` files are a newer format, use the MCP server's
   exported table in `tools/skyrim-mcp/.cache`).

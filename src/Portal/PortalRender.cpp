@@ -241,6 +241,8 @@ namespace
 	// pass of every frame and its search came to take most of the doorway's frame time.
 	std::vector<std::uint32_t> noAlphaTestVariant;
 	bool                       alphaTestBitAdded = false;  // by DrawPassHook, for the pass being drawn
+	bool                       streetWater = false;        // test (portal_light_debug): the portal pass draws water
+	bool                       streetGrass = false;        // test (portal_light_debug): the portal pass culls the grass manager's node
 	std::uint32_t              techniqueBeforeBit = 0;     // the technique DrawPassHook added it to
 
 	// BSLightingShader::SetupTechnique: false when the shader has no variant for the technique, and
@@ -309,7 +311,7 @@ namespace
 			// Water (an exterior's river seen from inside) depends on the world pass's water state
 			// (reflections, the water's own render targets), which this pass doesn't have. Left out
 			// for now.
-			if (inPortalSubmit && a_pass && a_pass->shader && a_pass->shader->shaderType.get() == RE::BSShader::Type::Water) {
+			if (inPortalSubmit && !streetWater && a_pass && a_pass->shader && a_pass->shader->shaderType.get() == RE::BSShader::Type::Water) {
 				CutBeforeFreed(a_pass);
 				return;
 			}
@@ -2339,6 +2341,11 @@ namespace
 					}
 					context.scene.reset(root);
 				}
+				if (streetGrass && !a_portal.cell->IsInteriorCell() && RE::PlayerCharacter::GetSingleton()->GetParentCell()->IsInteriorCell()) {
+					context.scene.reset(RE::BGSGrassManager::GetSingleton()->grassNode.get());
+					RE::BSCullingProcess::Process(context);
+					context.scene.reset(root);
+				}
 				if (lightDebug.streetParticles && !a_portal.cell->IsInteriorCell() && RE::PlayerCharacter::GetSingleton()->GetParentCell()->IsInteriorCell()) {
 					for (const auto& system : StreetParticleSystems(root)) {
 						context.scene.reset(system.get());
@@ -4048,6 +4055,8 @@ namespace Portal::Render
 		lightDebug.doorwayTone = a_settings.value("doorwayTone", lightDebug.doorwayTone);
 		lightDebug.streetParticles = a_settings.value("streetParticles", lightDebug.streetParticles);
 		lightDebug.streetLOD = a_settings.value("streetLOD", lightDebug.streetLOD);
+		streetWater = a_settings.value("streetWater", streetWater);
+		streetGrass = a_settings.value("streetGrass", streetGrass);
 		if (a_settings.contains("saveRoomMask")) {
 			roomMaskFile = std::filesystem::path(a_settings["saveRoomMask"].get<std::string>()).wstring();
 		}

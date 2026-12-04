@@ -944,6 +944,8 @@ the end. These were expensive to find. Add new ones in the same change that need
   queue run them (`RemoteCell.cpp`, `AnimateReferences`). Without the queue a merged room's fire
   had no flames: the particles stayed where they were at the merge, and their bounds there (in the
   interior's coordinates) left them out of the native backend's doorway cut.
+- **Grass is switched off indoors.** In an interior `BGSGrassManager` (ID 400452) has `enableGrass` (+0x88) false and no grass under its node (+0x68, in the world's `shadow scene node`). `AddCellGrass` (ID 15372) does nothing with grass off; with it on it loads a cell's grass from the buffer (ID 15373) or file (ID 15374) when one global byte is set, else generates it when another is (likely the grass ini switches; image + 0x1FD64C0 and + 0x1FD64A8 on AE 1.6.1170). No distance check against the player at its start.
+- **Waterfalls** (`FXWaterfall*`) are `BSEffectShaderProperty` meshes scrolled by `BSEffectShaderPropertyFloatController`s, with particle systems for their mist; Riverwood's are persistent references, so their animated list is the world's persistent cell's.
 - **Candle flames** are not shapes of their cell: every candle loaded feeds one particle system
   of the game's (`BSMasterParticleSystem`, `mpscandleflame01.nif`, no parent, at the origin), its
   add-on node (`BSValueNode`, `associatedObject`) listed in the system's `emitterObjs`. Each update
