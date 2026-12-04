@@ -517,7 +517,8 @@ namespace
 					return nullptr;
 				}
 				const auto* file = a_weather->GetFile(0);
-				return std::format("{:08X} '{}' {}", a_weather->GetFormID(), a_weather->GetFormEditorID(), file ? file->fileName : "?");
+				return std::format("{:08X} '{}' {}{}", a_weather->GetFormID(), a_weather->GetFormEditorID(), file ? file->fileName : "?",
+					Portal::Render::IsListedWeather(a_weather) ? " listed" : "");
 			};
 			result["sky"]["weathers"] = { { "current", Weather(sky->currentWeather) }, { "last", Weather(sky->lastWeather) }, { "default", Weather(sky->defaultWeather) },
 				{ "override", Weather(sky->overrideWeather) }, { "pct", sky->currentWeatherPct } };

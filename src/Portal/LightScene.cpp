@@ -51,6 +51,14 @@ namespace Portal::LightScene
 		// registered there (Show).
 		scene->GetRuntimeData().sceneGraphIndex = kSlot;
 		scene->name = "SeamlessPortalScene";
+		// A spot light's shadow cull walks child 3 of its scene (ID 107602 + 0x168), as the world
+		// scene's holds the cells. Ours has the space's nodes in whichever slots they were attached
+		// to: with fewer than four, the cull read past the array and crashed on walking out of a room
+		// seen from outside. Slot 3 is kept for an empty node; RenderRoomLightShadows puts the room
+		// there for the cull.
+		auto* cullSlot = RE::NiNode::Create(0);
+		cullSlot->name = "SeamlessShadowCullSlot";
+		scene->SetAt(kSpotCullChild, cullSlot);
 		ourName = scene->name.data();
 		return scene;
 	}
@@ -322,7 +330,14 @@ namespace Portal::LightScene
 			}
 			pairs += a_light->geomList.size();
 		});
+		// A spot light's shadow cull walks child 3 of its scene (ID 107602 + 0x168).
+		json children = json::array();
+		for (auto& child : a_scene->GetChildren()) {
+			children.push_back(child ? std::format("{} {}", child->GetRTTI() ? child->GetRTTI()->GetName() : "?", child->name.c_str()) : "null");
+		}
 		return {
+			{ "children", children },
+			{ "childCapacity", a_scene->GetChildren().capacity() },
 			{ "sceneGraphIndex", data.sceneGraphIndex },
 			{ "activeLights", data.activeLights.size() },
 			{ "activeShadowLights", data.activeShadowLights.size() },

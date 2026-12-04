@@ -2,6 +2,8 @@
 
 ## Latest
 
+- Rain and snow fall in the street seen through a doorway from inside, and not in the room, also
+  with an interior weather mod such as Helios.
 - The street seen from inside is sunlit as it is outside, instead of grey in the shade (with an
   interior lighting mod such as Helios).
 - With an interior weather mod (Helios), the street seen from inside keeps the outdoor weather's

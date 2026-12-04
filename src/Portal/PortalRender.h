@@ -27,6 +27,8 @@ namespace Portal::Render
 	// The weather outdoors, also while the player is inside, where the sky's can be a mod's indoor
 	// copy of it (TrackOutdoorWeather). Null before the first frame drawn.
 	[[nodiscard]] RE::TESWeather* OutdoorWeather();
+	// In a climate's or a region's weather list: a weather the world picks outdoors.
+	[[nodiscard]] bool IsListedWeather(const RE::TESWeather* a_weather);
 
 	// Diagnostics: scale the portal's ambient / directional light, bypass the Community Shaders hook.
 	json SetLightDebug(const json& a_settings);

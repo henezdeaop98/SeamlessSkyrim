@@ -441,6 +441,21 @@ namespace
 	bool worldDrawing = false;
 	bool standInsDrawn = false;
 
+	// The weather outdoors, also while the player is inside: what the street in a doorway is lit
+	// by. Indoors the sky's weather can be a mod's indoor copy of it (Helios: the same sky and
+	// clouds, a room's light and no rain), and the street through the Sleeping Giant's door was lit
+	// as a room. A weather the sky takes indoors with the clouds of the one recorded is taken for
+	// such a copy and the record kept. One with other clouds is a change: to it if the world picks
+	// it outdoors (ListedWeathers), else to the weather it replaced if that one is (Helios swaps in
+	// whichever copy it picks), else to the outdoor weather with its clouds. Outdoors it is the sky's.
+	struct OutdoorWeather
+	{
+		RE::TESWeather* current = nullptr;
+		RE::TESWeather* last = nullptr;
+		float           pct = 1.0f;  // how far from last to current (Sky::currentWeatherPct)
+	};
+	OutdoorWeather outdoorWeather;
+
 	// ---- rain and snow behind a door ----------------------------------------------------------
 	// The weather's precipitation is one particle shape (Sky::precip, under the world scene's
 	// "Weather" node) that the engine keeps centred on the camera. Rain writes no depth, so the
@@ -450,6 +465,12 @@ namespace
 	// with the main camera and against the main view's depth: in the doorway it is then exactly the
 	// rain the picture covers. (The far side's rain drawn from the portal camera was only the far,
 	// thin streaks: its near plane stands at the far gate.)
+	// The weather's rain made for the street seen through a doorway from inside, and kept out of
+	// the room's own view (PrecipitationUpdateHook). Main thread sets it, the render thread reads it.
+	std::atomic_bool precipForDoorway = false;
+	// The outdoor weather the doorway's rain shapes were made for (PrecipitationUpdateHook).
+	const RE::TESWeather* precipMadeFor = nullptr;
+
 	void DrawMainPrecipitation(RE::ShadowSceneNode* a_root)
 	{
 		// Not cut at the far door: this rain is the main view's, in the main view's coordinates.
@@ -464,6 +485,11 @@ namespace
 		data.activeShadowSceneNode = RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0];
 		data.eyePosition = camera->world.translate;
 		for (auto* shape : { precip->currentPrecip.get(), precip->lastPrecip.get() }) {
+			// Kept out of the room's view (PrecipitationUpdateHook), shown for this cull.
+			const bool hidden = shape && precipForDoorway && shape->GetAppCulled();
+			if (hidden) {
+				shape->SetAppCulled(false);
+			}
 			if (shape && !shape->GetAppCulled()) {
 				RE::BSCullingProcess::CullingContext context;
 				context.accumulator.reset(portalAccumulator.get());
@@ -474,6 +500,9 @@ namespace
 				// unless the view faced that corner.
 				context.cullMode = RE::BSCullingProcess::BSCPCullingType::kAllPass;
 				RE::BSCullingProcess::Process(context);
+			}
+			if (hidden) {
+				shape->SetAppCulled(true);
 			}
 		}
 		SetDepthTarget(RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN, RE::BSGraphics::SRTM_NO_CLEAR, 0);
@@ -497,6 +526,20 @@ namespace
 	// room's (the Bannered Mare's by 90 degrees): the update is given the wind's angle turned with it.
 	// The engine hands the emitter the wind only when its speed changes; here it does every frame,
 	// or the rain kept the room's angle on walking out and the street's on walking in.
+	// The street drawn through a doorway from inside (the portal pass, not merged): its rain is made
+	// as outdoors, from the outdoor weather (TrackOutdoorWeather; indoors the sky's can be a mod's copy
+	// without rain, Helios's), and drawn in the doorway alone (DrawMainPrecipitation). The room's own
+	// view doesn't draw it: indoors nothing falls.
+	std::optional<Portal::Manager::Active> StreetThroughDoorway()
+	{
+		auto* here = RE::PlayerCharacter::GetSingleton()->GetParentCell();
+		if (!here || !here->IsInteriorCell() || Portal::Manager::StreetMerged()) {
+			return std::nullopt;
+		}
+		const auto portal = Portal::Manager::ReadyPortal();
+		return portal && portal->cell && !portal->cell->IsInteriorCell() ? portal : std::nullopt;
+	}
+
 	struct PrecipitationUpdateHook
 	{
 		static void Thunk(RE::Precipitation* a_precip, float a_delta)
@@ -505,7 +548,33 @@ namespace
 			const auto mode = sky->mode;
 			const auto flags = sky->flags;
 			float      angle = sky->windAngle;
-			if (Portal::Manager::StreetMerged() && ::Render::Backend::MasksPrecipitation()) {
+			auto*      current = sky->currentWeather;
+			auto*      last = sky->lastWeather;
+			const auto pct = sky->currentWeatherPct;
+			const auto doorway = StreetThroughDoorway();
+			const auto mapping = doorway ? Portal::Doors::TryCompute(*doorway) : std::nullopt;
+			if (mapping && outdoorWeather.current) {
+				sky->mode = RE::Sky::Mode::kFull;
+				sky->currentWeather = outdoorWeather.current;
+				sky->lastWeather = outdoorWeather.last;
+				sky->currentWeatherPct = outdoorWeather.pct;
+				static REL::Relocation<void(RE::Sky*)> updateWind{ REL::RelocationID(25687, 26234) };
+				updateWind(sky);
+				angle = sky->windAngle;
+				// The rain falls round the main camera, in the room's coordinates: the street's wind
+				// turned back from the street's into them.
+				const auto& r = mapping->toLinked.rotate;
+				const RE::NiPoint3 world{ std::cos(angle), std::sin(angle), 0.0f };
+				const RE::NiPoint3 room{ r.entry[0][0] * world.x + r.entry[1][0] * world.y, r.entry[0][1] * world.x + r.entry[1][1] * world.y, 0.0f };
+				sky->windAngle = std::atan2(room.y, room.x);
+				// The update makes the shapes for the weather only on a change (Sky flags & 3, or a
+				// global; ID 26179 + 0x274), and walking in was the change to the room's weather:
+				// Helios's copy, no rain, the shapes let go. Made again for the outdoor weather.
+				if (precipMadeFor != outdoorWeather.current) {
+					sky->flags.set(static_cast<RE::Sky::Flags>(1));
+					precipMadeFor = outdoorWeather.current;
+				}
+			} else if (Portal::Manager::StreetMerged() && ::Render::Backend::MasksPrecipitation()) {
 				sky->mode = RE::Sky::Mode::kFull;
 				// The engine's own wind step, the one Sky::Update has inlined.
 				static REL::Relocation<void(RE::Sky*)> updateWind{ REL::RelocationID(25687, 26234) };
@@ -519,6 +588,21 @@ namespace
 			sky->windAngle = angle;
 			sky->flags = flags;
 			sky->mode = mode;
+			sky->currentWeather = current;
+			sky->lastWeather = last;
+			sky->currentWeatherPct = pct;
+			const bool forDoorway = mapping && outdoorWeather.current;
+			if (!forDoorway) {
+				precipMadeFor = nullptr;
+			}
+			if (forDoorway) {
+				for (auto* shape : { a_precip->currentPrecip.get(), a_precip->lastPrecip.get() }) {
+					if (shape) {
+						shape->SetAppCulled(true);
+					}
+				}
+			}
+			precipForDoorway = forDoorway;
 		}
 
 		// Called from two places (Sky::Update and ID 26222), so the function itself is redirected:
@@ -844,19 +928,6 @@ namespace
 		RE::NiColor  fogFarColor;
 	};
 
-	// The weather outdoors, also while the player is inside: what the street in a doorway is lit
-	// by. Indoors the sky's weather can be a mod's indoor copy of it (Helios: the same sky and
-	// clouds, a room's light and no rain), and the street through the Sleeping Giant's door was lit
-	// as a room. A weather the sky takes indoors with the clouds of the one recorded is taken for
-	// such a copy and the record kept; one with other clouds is a real change (a weather forced
-	// indoors), and the record follows it. Outdoors it is the sky's.
-	struct OutdoorWeather
-	{
-		RE::TESWeather* current = nullptr;
-		RE::TESWeather* last = nullptr;
-		float           pct = 1.0f;  // how far from last to current (Sky::currentWeatherPct)
-	};
-	OutdoorWeather outdoorWeather;
 
 	bool SameClouds(const RE::TESWeather* a_one, const RE::TESWeather* a_other)
 	{
@@ -877,6 +948,56 @@ namespace
 		return std::format("{:08X} ({})", a_weather->GetFormID(), file ? file->fileName : "?");
 	}
 
+	// The weathers the world picks from outdoors: those in a climate's or a region's weather list.
+	// Sorted, for a binary search.
+	const std::vector<const RE::TESWeather*>& ListedWeathers()
+	{
+		static const auto listed = [] {
+			std::vector<const RE::TESWeather*> weathers;
+			auto* data = RE::TESDataHandler::GetSingleton();
+			for (auto* climate : data->GetFormArray<RE::TESClimate>()) {
+				for (auto* type : climate->weatherList) {
+					weathers.push_back(type->weather);
+				}
+			}
+			for (auto* region : data->GetFormArray<RE::TESRegion>()) {
+				if (!region->dataList) {
+					continue;
+				}
+				for (auto* regionData : region->dataList->regionDataList) {
+					if (regionData->GetType() == RE::TESRegionData::Type::kWeather) {
+						for (auto* type : static_cast<RE::TESRegionDataWeather*>(regionData)->weatherTypes) {
+							weathers.push_back(type->weather);
+						}
+					}
+				}
+			}
+			std::ranges::sort(weathers);
+			weathers.erase(std::ranges::unique(weathers).begin(), weathers.end());
+			logger::info("sky: {} weathers listed in climates and regions", weathers.size());
+			return weathers;
+		}();
+		return listed;
+	}
+
+	// The outdoor weather a weather seen indoors stands for. A mod that changes the weather indoors
+	// (Helios) swaps in its own copy: same clouds, no rain, interior light, in no climate or region.
+	// That maps back to a listed weather with the same clouds; several can share them, and the first
+	// is taken.
+	RE::TESWeather* OutdoorOriginal(RE::TESWeather* a_weather)
+	{
+		const auto& listed = ListedWeathers();
+		if (std::ranges::binary_search(listed, a_weather)) {
+			return a_weather;
+		}
+		for (auto* weather : RE::TESDataHandler::GetSingleton()->GetFormArray<RE::TESWeather>()) {
+			if (std::ranges::binary_search(listed, weather) && SameClouds(weather, a_weather)) {
+				return weather;
+			}
+		}
+		return a_weather;
+	}
+
 	// Render thread, each frame before the world is drawn.
 	void TrackOutdoorWeather()
 	{
@@ -887,10 +1008,21 @@ namespace
 			return;
 		}
 		const auto before = outdoorWeather.current;
-		if (!here->IsInteriorCell() || !outdoorWeather.current) {
+		if (!here->IsInteriorCell()) {
 			outdoorWeather = { now, sky->lastWeather, sky->currentWeatherPct };
-		} else if (now != outdoorWeather.current && !SameClouds(now, outdoorWeather.current)) {
-			outdoorWeather = { now, outdoorWeather.current, sky->currentWeatherPct };
+		} else if (!outdoorWeather.current || (now != outdoorWeather.current && !SameClouds(now, outdoorWeather.current))) {
+			auto* skyLast = sky->lastWeather;
+			if (std::ranges::binary_search(ListedWeathers(), now)) {
+				outdoorWeather = { now, outdoorWeather.current ? outdoorWeather.current : skyLast, sky->currentWeatherPct };
+			} else if (skyLast && std::ranges::binary_search(ListedWeathers(), skyLast)) {
+				// A mod's copy swapped in for a weather just set (Helios puts in whichever copy it
+				// picks, not always the copy of that weather): the weather it replaced stands.
+				if (skyLast != outdoorWeather.current) {
+					outdoorWeather = { skyLast, outdoorWeather.current, 1.0f };
+				}
+			} else {
+				outdoorWeather = { OutdoorOriginal(now), outdoorWeather.current, sky->currentWeatherPct };
+			}
 		} else {
 			// The sky's transition is the record's only while it runs between copies of the
 			// record's two weathers; otherwise the record's is taken as finished.
@@ -1694,9 +1826,9 @@ namespace
 		RE::BSGraphics::DepthStencilData  saved;
 	};
 
-	// Before the portal pass: the maps of a_root's shadow lights, for a_camera. True if any light has
+	// Before the portal pass: the maps of a_root's shadow lights, for a_camera; a_room is the space's cell 3D. True if any light has
 	// shadows to draw (then BuildRoomLightMask must follow: it gives the maps' slices back).
-	bool RenderRoomLightShadows(RE::ShadowSceneNode* a_root, RE::NiCamera* a_camera)
+	bool RenderRoomLightShadows(RE::ShadowSceneNode* a_root, RE::NiCamera* a_camera, RE::NiAVObject* a_room)
 	{
 		static REL::Relocation<void (*)(RE::ShadowSceneNode*)>                                                clearSlots{ REL::ID(106367) };
 		static REL::Relocation<void (*)(RE::ShadowSceneNode*, RE::BSShadowLight*, std::uint32_t, std::uint32_t)> assignSlots{ REL::ID(106365) };
@@ -1729,10 +1861,16 @@ namespace
 			// names (ID 107602 + 0x156): the room's lights came from the world scene and kept its
 			// index, and culled the street around the room's coordinates, into an empty map.
 			SEAMLESS_ASSERT(RE::BSShaderManager::State::GetSingleton().shadowSceneNode[Portal::LightScene::kSlot] == a_root);
+			// It walks only that scene's child 3 (LightScene::kSpotCullChild), kept empty: the room there
+			// for the cull.
 			const auto ownIndex = data.sceneGraphIndex;
 			data.sceneGraphIndex = Portal::LightScene::kSlot;
+			auto& cullChild = a_root->GetChildren()[Portal::LightScene::kSpotCullChild];
+			RE::NiPointer<RE::NiAVObject> kept(a_room);
+			std::swap(cullChild, kept);
 			const auto first = slot;
 			light->Accumulate(slot, data.maskIndex, a_root);
+			std::swap(cullChild, kept);
 			data.sceneGraphIndex = ownIndex;
 			SEAMLESS_ASSERT(slot == first + light->shadowMapCount);
 			roomShadowLights.push_back(light.get());
@@ -2142,7 +2280,7 @@ namespace
 		if (roomLightShadowsWanted) {
 			const Perf::Scope scope("portal light shadows");
 			Perf::GpuBegin("gpu portal light shadows");
-			roomLightShadows = RenderRoomLightShadows(root, portalCamera.get());
+			roomLightShadows = RenderRoomLightShadows(root, portalCamera.get(), a_portal.cell->GetRuntimeData().loadedData->cell3D.get());
 			Perf::GpuEnd("gpu portal light shadows");
 		}
 		const bool depthPrepass = nativeShadows || roomLightShadows;
@@ -2352,10 +2490,11 @@ namespace
 		if (shadowed) {
 			::Render::Backend::SetPortalShadows(nullptr, nullptr, nullptr);
 		}
-		// The weather's rain falls through a city gate too. Not in a doorway picture: it is kept,
-		// and would show its streaks standing still in any weather.
+		// The weather's rain falls through a city gate too, and through a door seen from inside
+		// (PrecipitationUpdateHook). Not in a doorway picture: it is kept, and would show its
+		// streaks standing still in any weather.
 		if (useBackend && lightDebug.precipitation && atRenderScale && !a_portal.cell->IsInteriorCell() &&
-			!RE::PlayerCharacter::GetSingleton()->GetParentCell()->IsInteriorCell()) {
+			(!RE::PlayerCharacter::GetSingleton()->GetParentCell()->IsInteriorCell() || precipForDoorway)) {
 			DrawMainPrecipitation(root);
 		}
 		scissor.Off();
@@ -3672,6 +3811,11 @@ namespace Portal::Render
 	RE::TESWeather* OutdoorWeather()
 	{
 		return outdoorWeather.current;
+	}
+
+	bool IsListedWeather(const RE::TESWeather* a_weather)
+	{
+		return std::ranges::binary_search(ListedWeathers(), a_weather);
 	}
 
 	json OutdoorLightingProbe()

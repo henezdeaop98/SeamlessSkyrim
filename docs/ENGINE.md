@@ -657,7 +657,9 @@ the end. These were expensive to find. Add new ones in the same change that need
   - A spot light's Accumulate (ID 107602 + 0x156) ignores the scene it is given. It culls
     `shadowSceneNode[sceneGraphIndex]` (light + 0x554). A room's lights moved into our scene keep
     the world's index 0, and so culled the street into an empty map. A point light's (parabolic)
-    culls the scene given.
+    culls the scene given. It walks only that scene's child 3 (+0x168: `children[3]`; the world
+    scene's holds the cells), read whether or not the array is that long: a scene of ours with
+    fewer children crashed in the spot light's cull on walking out of the Sleeping Giant.
   - The mask step (ID 107140 → 107141) walks the scene at ID 415033. It draws each light's channel
     (colour write mask by `maskIndex`) into `kSHADOW_MASK`, within the light's
     `projectedBoundingBox` (+0x544: left, right, top, bottom; the whole screen is (0, width,
@@ -694,6 +696,15 @@ the end. These were expensive to find. Add new ones in the same change that need
   - A mod's interior weather (Helios) replaces the sky's weather indoors through
     `Sky::overrideWeather` with a copy of the outdoor one: the same cloud textures and colours,
     the room's light, no precipitation. `Sky::currentWeather` then is the copy, not the outdoors.
+    Not always the copy of that weather: SkyrimStormRain forced indoors became Helios's
+    SkyrimFog copy. The weather it replaced stays in `Sky::lastWeather`. The weathers the world
+    picks outdoors are those in a climate's (`TESClimate::weatherList`) or a region's weather list
+    (`TESRegionDataWeather::weatherTypes`): 215 with Azurite III and Helios.
+  - The update makes the shapes only on a weather change: `Sky::flags & 3` or a global bit (ID
+    403330 + 0x340, bit 1), at ID 26179 + 0x274. Then the current shape becomes the last, and ID
+    18500 makes one from the current weather's precipitation (`TESWeather` + 0x8C8; none: the
+    shape is let go). Walking in under Helios is such a change to a weather with none: the shapes
+    are gone until the next change. Swapping the weathers in for an update doesn't make them.
   - The occlusion map (ID 26175, from `RenderPlayerView` after the shadow masks) is drawn every
     frame indoors too, from the main view's cull roots, as long as the weather has rain or snow.
     ID 26176 switches it (and clears it once).

@@ -9,6 +9,8 @@
 namespace Portal::LightScene
 {
 	inline constexpr std::uint32_t kSlot = 3;
+	// The child of a scene a spot light's shadow cull walks (ID 107602 + 0x168): kept for an empty node.
+	inline constexpr std::uint32_t kSpotCullChild = 3;
 
 	// A new scene to attach a space under, not registered (not drawn) until Show.
 	[[nodiscard]] RE::NiPointer<RE::ShadowSceneNode> Create();
