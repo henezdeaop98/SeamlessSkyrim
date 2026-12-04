@@ -2,6 +2,8 @@
 
 ## Latest
 
+- The street seen from inside has the outdoor weather's fog, instead of standing out crisp and
+  dark in a storm.
 - Rain and snow fall in the street seen through a doorway from inside, and not in the room, also
   with an interior weather mod such as Helios.
 - The street seen from inside is sunlit as it is outside, instead of grey in the shade (with an

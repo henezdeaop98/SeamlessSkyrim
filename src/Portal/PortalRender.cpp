@@ -1198,6 +1198,33 @@ namespace
 		}
 	}
 
+	// The lighting shader's technique setup (ID 107320) uploads the fog of the active light scene's
+	// fog property (ID 105637 by scene index; near colour +0x38, far colour +0x44, near +0x50, far
+	// +0x54, power +0x84, most +0x88). Nothing set our scene's: the street through the Sleeping
+	// Giant's door stood crisp and dark in a storm, outside it was hazed blue-grey. The outdoor
+	// weather's fog, as the merged street has it (MergedFog); none when the weather has none.
+	void ApplyStreetFog(RE::ShadowSceneNode* a_scene)
+	{
+		static REL::Relocation<std::byte* (*)(int)> fogOf{ REL::RelocationID(98984, 105637) };
+		SEAMLESS_ASSERT(RE::BSShaderManager::State::GetSingleton().shadowSceneNode[Portal::LightScene::kSlot] == a_scene);
+		auto*      property = fogOf(Portal::LightScene::kSlot);
+		const auto fog = Portal::Render::MergedFog();
+		const auto put = [&](std::size_t a_offset, float a_value) { std::memcpy(property + a_offset, &a_value, sizeof(float)); };
+		if (!fog) {
+			put(0x50, 0.0f);
+			put(0x54, 0.0f);
+			return;
+		}
+		for (int i = 0; i < 3; ++i) {
+			put(0x38 + 4 * i, (*fog)[4 + i]);
+			put(0x44 + 4 * i, (*fog)[7 + i]);
+		}
+		put(0x50, (*fog)[0]);
+		put(0x54, (*fog)[1]);
+		put(0x84, (*fog)[2]);
+		put(0x88, (*fog)[3]);
+	}
+
 	std::optional<SkyColors> ApplyRemoteLighting(RE::ShadowSceneNode* a_scene, RE::TESObjectCELL* a_cell)
 	{
 		std::optional<AmbientState> ambient;
@@ -1213,6 +1240,7 @@ namespace
 			auto& scale = RE::ImageSpaceManager::GetSingleton()->GetRuntimeData().data.baseData.hdr.sunlightScale;
 			savedSunlightScale = scale;
 			scale = Portal::Manager::OutdoorSunlightScale();
+			ApplyStreetFog(a_scene);
 		}
 		if (a_cell->IsInteriorCell()) {
 			ApplyCellDirectional(a_scene, a_cell);

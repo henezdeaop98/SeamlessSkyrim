@@ -741,7 +741,10 @@ the end. These were expensive to find. Add new ones in the same change that need
 - **Directional ambient** is one global, set per frame by `Sky::SetDirectionalAmbientColors`
   (ID 105643). Its raw inputs are at ID 414646 (0x48 bytes), the tint at IDs 390997-390999, the
   fresnel at ID 391000.
-- **Sun light and fog:** every `ShadowSceneNode` has its own sun light and fog property.
+- **Sun light and fog:** every `ShadowSceneNode` has its own sun light and fog property. The lighting
+  shader's technique setup (ID 107320) uploads the active scene's fog (ID 105637 by scene index:
+  near colour +0x38, far colour +0x44, near +0x50, far +0x54, power +0x84, most +0x88). A scene of
+  our own has none until it is written there.
 - **The lighting shader's sun colour** is the light's diffuse x its fade x the current image space's
   HDR sunlight scale (`BSLightingShader::SetupGeometry`, ID 107300 + 0x595: `ImageSpaceManager`
   + 0xE0, `data.baseData.hdr.sunlightScale`). Indoors that is the room's image space, near 0 under
