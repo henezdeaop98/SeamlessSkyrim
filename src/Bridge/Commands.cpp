@@ -1448,6 +1448,61 @@ namespace Bridge
 				 search(Portal::LightScene::Get(), "portal");
 				 return json{ { "found", found } };
 			 } } },
+			// The game's shared particle systems (BSMasterParticleSystem: chimney smoke, street mist,
+			// candle flames): where each hangs, its emitters near the player and far (another space's,
+			// such as the street seen from inside), and its particle shapes.
+			{ "master_particles", { [](const json&) {
+				 const auto player = RE::PlayerCharacter::GetSingleton()->GetPosition();
+				 json       systems = json::array();
+				 std::vector<RE::BSMasterParticleSystem*> seen;
+				 const auto search = [&](RE::NiAVObject* a_root, const char* a_where) {
+					 RE::BSVisit::TraverseScenegraphObjects(a_root, [&](RE::NiAVObject* a_object) {
+						 auto* system = netimmerse_cast<RE::BSMasterParticleSystem*>(a_object);
+						 if (!system || std::ranges::find(seen, system) != seen.end()) {
+							 return RE::BSVisit::BSVisitControl::kContinue;
+						 }
+						 seen.push_back(system);
+						 auto& data = system->GetMasterParticleSystemRuntimeData();
+						 int   close = 0;
+						 json  distant = json::array();
+						 for (const auto& emitter : data.emitterObjs) {
+							 const auto& at = emitter->world.translate;
+							 if (at.GetDistance(player) < 8000.0f) {
+								 ++close;
+							 } else if (distant.size() < 4) {
+								 distant.push_back(std::format("{} '{}' at ({:.0f} {:.0f} {:.0f}) {:X}", emitter->GetRTTI()->name, emitter->name.c_str(), at.x, at.y, at.z, emitter->GetFlags().underlying()));
+							 }
+						 }
+						 json particles = json::array();
+						 for (auto* shape : data.particles) {
+							 const auto& bound = shape->worldBound;
+							 auto*       particleData = shape->GetParticlesRuntimeData().particleData.get();
+							 std::string modifiers;
+							 if (auto* system = netimmerse_cast<RE::NiParticleSystem*>(shape)) {
+								 for (const auto& modifier : system->GetParticleSystemRuntimeData().modifierList) {
+									 modifiers += std::format(" {}", modifier->GetRTTI()->name);
+									 // The distance LOD's values (begin, end, emit scale, size scale as read from the file).
+									 if (std::string_view(modifier->GetRTTI()->name) == "BSPSysLODModifier") {
+										 const auto* values = reinterpret_cast<const float*>(reinterpret_cast<const std::byte*>(modifier.get()) + 0x30);
+										 modifiers += std::format("[{:.0f} {:.0f} {:.2f} {:.2f}]", values[0], values[1], values[2], values[3]);
+									 }
+								 }
+							 }
+							 particles.push_back(std::format("'{}' {:X} parent '{}' bound ({:.0f} {:.0f} {:.0f}) r {:.0f} active {} of {} |{}", shape->name.c_str(), shape->GetFlags().underlying(),
+								 shape->parent ? shape->parent->name.c_str() : "-", bound.center.x, bound.center.y, bound.center.z, bound.radius,
+								 particleData ? particleData->GetActiveVertexCount() : 0, particleData ? particleData->GetParticlesRuntimeData().maxNumVertices : 0, modifiers));
+						 }
+						 const auto* parent = system->parent;
+						 systems.push_back({ { "name", system->name.c_str() }, { "in", a_where }, { "flags", std::format("{:X}", system->GetFlags().underlying()) },
+							 { "parent", parent ? std::format("{} '{}'", parent->GetRTTI()->name, parent->name.c_str()) : "-" }, { "emitters", data.emitterObjs.size() },
+							 { "near", close }, { "far", distant }, { "maxEmitters", data.maxEmitterObj }, { "particles", particles } });
+						 return RE::BSVisit::BSVisitControl::kContinue;
+					 });
+				 };
+				 search(RE::Main::WorldRootNode(), "world");
+				 search(Portal::LightScene::Get(), "portal");
+				 return json{ { "systems", systems } };
+			 } } },
 			// Diagnostics: hides or shows the nodes of one reference's 3D named {name}, to see which
 			// shape draws what.
 			{ "ref_node_cull", { [](const json& a) {

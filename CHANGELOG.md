@@ -2,6 +2,8 @@
 
 ## Latest
 
+- The street seen from inside has its drifting mist, motes and chimney smoke (still fainter than
+  outside).
 - The street seen from inside has the outdoors' colour and brightness grading instead of the
   room's (not with Community Shaders, AE only).
 - The street seen from inside has the outdoor weather's fog, instead of standing out crisp and

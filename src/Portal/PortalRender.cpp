@@ -414,6 +414,7 @@ namespace
 		bool  sunShadows = true;      // the sun's shadows in the portal pass of an outdoor space
 		bool  roomShadows = true;     // the shadows of an interior's own lights in its portal pass
 		bool  doorwayTone = true;     // the street seen from inside tone mapped with the outdoors' image space
+		bool  streetParticles = true;  // the game's shared particle systems the street feeds, in its portal pass
 		bool  tintDoorway = false;    // the doorway's picture tinted red: tells which flashes are in it
 		// Switches for finding a whole-screen flash (the in-game menu): each leaves one part out.
 		bool  skipPortalPass = false;   // no portal pass, nothing in the doorway
@@ -456,6 +457,40 @@ namespace
 		float           pct = 1.0f;  // how far from last to current (Sky::currentWeatherPct)
 	};
 	OutdoorWeather outdoorWeather;
+
+	// ---- the street's mist and smoke seen from inside ---------------------------------------------
+	// A street's mist, chimney smoke, torch embers and forest motes are no shapes of its cell: each
+	// kind is one particle system of the game's (BSMasterParticleSystem, MPSMistStreet01.nif ...),
+	// fed by add-on nodes (BSValueNode, associatedObject) in the street's references, as candle
+	// flames are (ENGINE.md). The system hangs in the world scene and emits at the add-ons' own
+	// coordinates, the street's, but is drawn only by the player's view: from inside, the street's
+	// mist was made and moved and never seen in the doorway. Culled into the portal pass as well.
+	struct StreetSystems
+	{
+		const RE::NiAVObject*                                  root = nullptr;
+		std::vector<RE::NiPointer<RE::BSMasterParticleSystem>> systems;
+		int                                                    age = 0;  // views since the street was searched
+	} streetSystems;
+	// A street's references load over seconds after its attach.
+	constexpr int kStreetSystemSearchViews = 60;
+
+	const std::vector<RE::NiPointer<RE::BSMasterParticleSystem>>& StreetParticleSystems(RE::NiAVObject* a_street)
+	{
+		if (streetSystems.root != a_street || ++streetSystems.age > kStreetSystemSearchViews) {
+			streetSystems.root = a_street;
+			streetSystems.age = 0;
+			streetSystems.systems.clear();
+			RE::BSVisit::TraverseScenegraphObjects(a_street, [](RE::NiAVObject* a_object) {
+				auto* node = netimmerse_cast<RE::BSValueNode*>(a_object);
+				auto* system = node ? node->associatedObject.get() : nullptr;
+				if (system && std::ranges::find(streetSystems.systems, system, [](const auto& a_system) { return a_system.get(); }) == streetSystems.systems.end()) {
+					streetSystems.systems.emplace_back(system);
+				}
+				return RE::BSVisit::BSVisitControl::kContinue;
+			});
+		}
+		return streetSystems.systems;
+	}
 
 	// ---- rain and snow behind a door ----------------------------------------------------------
 	// The weather's precipitation is one particle shape (Sky::precip, under the world scene's
@@ -2286,6 +2321,13 @@ namespace
 			{
 				const Perf::Scope scope("portal cull");
 				RE::BSCullingProcess::Process(context);
+				if (lightDebug.streetParticles && !a_portal.cell->IsInteriorCell() && RE::PlayerCharacter::GetSingleton()->GetParentCell()->IsInteriorCell()) {
+					for (const auto& system : StreetParticleSystems(root)) {
+						context.scene.reset(system.get());
+						RE::BSCullingProcess::Process(context);
+					}
+					context.scene.reset(root);
+				}
 			}
 			if (capturing) {
 				ShowActorsAgain(actors);
@@ -2497,6 +2539,15 @@ namespace
 			// (NativeLighting) makes the room's mapped shadow lights the draws' shadow lights.
 			auto&       maskEntry = RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kSHADOW_MASK];
 			const auto  savedMaskEntry = maskEntry;
+			// Soft particles and other effects fade against "the scene's depth", one of the world's
+			// depth copies (after the depth prepass, after water): the room's. A street's mist seen
+			// from inside faded out against the doorway's frame, a few hundred units away; it reads
+			// the portal's own depth instead (the effect unbinds the depth target while it draws).
+			auto&      depthCopies = RE::BSGraphics::Renderer::GetSingleton()->GetDepthStencilData().depthStencils;
+			const auto savedPrepassSRV = depthCopies[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV;
+			const auto savedWaterSRV = depthCopies[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_WATER_COPY].depthSRV;
+			depthCopies[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV = DrawingTargets().depth.depthSRV;
+			depthCopies[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_WATER_COPY].depthSRV = DrawingTargets().depth.depthSRV;
 			if (portalRoomMask) {
 				maskEntry.texture = roomMask.texture;
 				maskEntry.RTV = roomMask.RTV;
@@ -2508,6 +2559,8 @@ namespace
 			RE::BSGraphics::Renderer::SubmitAccumulator(portalCamera.get(), portalAccumulator.get(), submitFlags);
 			Perf::GpuEnd("gpu portal submit");
 			maskEntry = savedMaskEntry;
+			depthCopies[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_ZPREPASS_COPY].depthSRV = savedPrepassSRV;
+			depthCopies[RE::RENDER_TARGETS_DEPTHSTENCIL::kPOST_WATER_COPY].depthSRV = savedWaterSRV;
 			::Render::Native::SetPortalShadowLights({});
 		}
 		inPortalSubmit = false;
@@ -3975,6 +4028,7 @@ namespace Portal::Render
 		lightDebug.sunShadows = a_settings.value("sunShadows", lightDebug.sunShadows);
 		lightDebug.roomShadows = a_settings.value("roomShadows", lightDebug.roomShadows);
 		lightDebug.doorwayTone = a_settings.value("doorwayTone", lightDebug.doorwayTone);
+		lightDebug.streetParticles = a_settings.value("streetParticles", lightDebug.streetParticles);
 		if (a_settings.contains("saveRoomMask")) {
 			roomMaskFile = std::filesystem::path(a_settings["saveRoomMask"].get<std::string>()).wstring();
 		}

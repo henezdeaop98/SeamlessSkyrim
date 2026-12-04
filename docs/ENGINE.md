@@ -943,6 +943,15 @@ the end. These were expensive to find. Add new ones in the same change that need
   hidden ancestor doesn't count) and emits from the nearest ones (ID 76893). Hiding a cell or
   masking its shapes leaves its flames burning; `MergedCull` takes the unseen candles of a merged
   room off the list and puts them back.
+- **Street mist, chimney smoke, torch embers and forest motes** are shared particle systems too
+  (`MPSMistStreet01.nif`, `MPSSmokeChimney01/02.nif`, `MPSTorchEmbers01.nif`, `mpsmotesforest01.nif`),
+  fed by add-on nodes in the street's references (`FXMistStreet01`). They hang in the world scene
+  at the origin and emit at the add-ons' coordinates, but only the player's view draws them: from
+  inside, the street's were made and moved and never in the doorway (bridge `master_particles`).
+- **Soft particles** read the depth from one of the world's depth copies (the `kPOST_ZPREPASS_COPY`
+  or `kPOST_WATER_COPY` entry's `depthSRV`; which one wasn't told apart) while the depth target
+  stays bound read-only. A second view's effects read the main view's depth unless those
+  entries point at its own.
 - **`ShadowSceneNode::particleNodes`** (+0x1C8) is only a queue: the light update (ID 106335)
   pairs each new particle node with lights and empties it every frame. It doesn't animate.
 - **`BGSTerrainManager` layout:**
