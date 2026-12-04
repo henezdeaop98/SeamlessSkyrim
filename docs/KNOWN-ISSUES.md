@@ -25,3 +25,7 @@
 - The street's own tone map in its doorway from inside (`doorwayTone`) is AE only (the call site, ID 105674 + 0x178, has no SE offset; the offset checked on AE 1.7.104 only, a wrong one stops the game at startup) and works without Community Shaders only: Community Shaders draws the doorway itself and hooks the same call
 - In a storm, the street through the Sleeping Giant's doorway is darker in its shadows and more contrasted than outside: the outdoors' bloom haze is missing (ENGINE.md, the tone map), the frame's bloom runs once with the room's settings
 - The street's mist, motes and chimney smoke seen from inside (the game's shared particle systems, `StreetParticleSystems`) are drawn, but much fainter than outside (the Sleeping Giant in a storm). Not the soft particles' depth: they read the doorway's own since, with no visible change. Next to check: how many particles each system holds inside against outside (bridge `master_particles`)
+- No clouds in the street seen from inside without an interior weather mod: the sky is in interior mode indoors (no dome, no clouds) and the doorway shows the gradient `DrawSky` paints. With Helios the room's own sky shows the clouds (ENGINE.md, the sky behind a doorway's picture)
+- The street seen from inside misses the far land: mountains behind Riverwood are cut off (the Sleeping Giant, 2026-12-04), with gaps elsewhere too
+- The street seen from inside has no grass
+- Water in the street seen from inside can be missing or stand still

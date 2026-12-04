@@ -545,6 +545,12 @@ the end. These were expensive to find. Add new ones in the same change that need
 - **Frame:** `Main::RenderPlayerView` (ID 36559) → shadow maps → `RenderDepth` (107139) →
   `RenderShadowmasks` (107140) → `RenderWorld` (107142, executes the accumulated draw lists) →
   `RenderFirstPersonView` (107129) → `RenderWaterEffects` (36560) → post.
+- **The sky behind a doorway's picture is the main view's.** The composite writes the picture's
+  depth, far where the portal pass drew nothing, and the main view's sky is drawn after it, into
+  what is still far. With an interior weather mod (Helios: sky in full mode indoors, its indoor
+  copy of the weather with the same clouds) the street seen from inside has the real clouds that
+  way. The sky culled into the portal pass as well (moved to the portal camera) changed nothing:
+  the main view's sky paints over it, the sky writes no depth.
 - **Inside `Main::RenderWorld`:** `Renderer::StartAccumulating` (106437) draws the opaque world
   and the sky (ID 106583; Community Shaders ends its deferred pass after the blended decals at
   + 0x308), then ambient occlusion (107245), then `FinishAccumulatingPostResolveDepth` (106438,
